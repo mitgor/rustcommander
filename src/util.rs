@@ -1,49 +1,38 @@
 //! Small formatting helpers that follow the Java app's output.
-use std::ffi::CString;
+use jiff::{Timestamp, ZonedDateTime, civil::DateTime, tz::TimeZone};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub fn now_ms() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
 }
 
-fn tm(ms: i64, utc: bool) -> libc::tm {
-    unsafe {
-        let t = ms.div_euclid(1000) as libc::time_t;
-        let mut out: libc::tm = std::mem::zeroed();
-        if utc { libc::gmtime_r(&t, &mut out) } else { libc::localtime_r(&t, &mut out) };
-        out
-    }
+fn zoned(ms: i64, tz: TimeZone) -> ZonedDateTime {
+    Timestamp::from_millisecond(ms).unwrap_or_default().to_zoned_datetime(tz)
 }
-fn strftime(fmt: &str, tm: &libc::tm) -> String {
-    let Ok(f) = CString::new(fmt) else { return String::new() };
-    let mut buf = [0u8; 256];
-    let n = unsafe { libc::strftime(buf.as_mut_ptr().cast(), buf.len(), f.as_ptr(), tm) };
-    String::from_utf8_lossy(&buf[..n]).into_owned()
+fn strftime(fmt: &str, t: &ZonedDateTime) -> String {
+    // The pattern may come from the settings file: a wrong one is shown as it is.
+    jiff::fmt::strtime::format(fmt, t).unwrap_or_else(|_| fmt.into())
 }
 /// `fmt` is a strftime pattern, applied in local time.
 pub fn format_date(ms: i64, fmt: &str) -> String {
-    strftime(fmt, &tm(ms, false))
+    strftime(fmt, &zoned(ms, TimeZone::system()))
 }
 pub fn utc_compact(ms: i64) -> String {
-    strftime("%Y%m%d%H%M%S", &tm(ms, true))
+    strftime("%Y%m%d%H%M%S", &zoned(ms, TimeZone::UTC))
 }
 /// (year, month, day, hour, minute, second) in local time.
 pub fn local_parts(ms: i64) -> [i32; 6] {
-    let t = tm(ms, false);
-    [t.tm_year + 1900, t.tm_mon + 1, t.tm_mday, t.tm_hour, t.tm_min, t.tm_sec]
+    let t = zoned(ms, TimeZone::system());
+    [t.year() as i32, t.month() as i32, t.day() as i32, t.hour() as i32, t.minute() as i32, t.second() as i32]
 }
-/// Parses `YYYY-MM-DD HH:MM[:SS]` as local time.
+/// Parses `YYYY-MM-DD HH:MM[:SS]` as local time. `None` for a time that does not exist, such as Feb 31.
 pub fn parse_date(s: &str) -> Option<i64> {
-    let n: Vec<i32> = s.split(|c: char| !c.is_ascii_digit()).filter(|x| !x.is_empty()).map(|x| x.parse().ok()).collect::<Option<_>>()?;
+    let n: Vec<i16> = s.split(|c: char| !c.is_ascii_digit()).filter(|x| !x.is_empty()).map(|x| x.parse().ok()).collect::<Option<_>>()?;
     let [y, mo, d, h, mi, rest @ ..] = n.as_slice() else { return None };
-    let sec = rest.first().copied().unwrap_or(0);
-    unsafe {
-        let mut t: libc::tm = std::mem::zeroed();
-        (t.tm_year, t.tm_mon, t.tm_mday, t.tm_hour, t.tm_min, t.tm_sec, t.tm_isdst) = (y - 1900, mo - 1, *d, *h, *mi, sec, -1);
-        let r = libc::mktime(&mut t);
-        // mktime silently turns Feb 31 into March; refuse instead.
-        (r != -1 && t.tm_mday == *d && t.tm_mon == mo - 1 && t.tm_hour == *h && t.tm_min == *mi).then_some(r as i64 * 1000)
-    }
+    let small = |x: i16| i8::try_from(x).ok();
+    let t = DateTime::new(*y, small(*mo)?, small(*d)?, small(*h)?, small(*mi)?, small(rest.first().copied().unwrap_or(0))?, 0).ok()?;
+    let z = t.to_zoned_datetime(TimeZone::system()).ok()?;
+    (z.datetime() == t).then(|| z.timestamp().as_millisecond())
 }
 
 pub fn thousands(n: u64) -> String {
@@ -147,6 +136,9 @@ mod tests {
         assert_eq!(local_parts(t), [2024, 2, 29, 13, 45, 10]);
         assert!(parse_date("2023-02-29 00:00").is_none());
         assert_eq!(utc_compact(0), "19700101000000");
+        assert_eq!(utc_compact(-1000), "19691231235959");
+        assert_eq!(format_date(t, "%m/%d/%y %I:%M %p"), "02/29/24 01:45 PM");
+        assert_eq!(format_date(t, "%!"), "%!");
     }
     #[test]
     fn text_roundtrip() {

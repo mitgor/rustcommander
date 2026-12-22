@@ -1,0 +1,59 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  unix:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup update stable --no-self-update
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libarchive-dev libssl-dev zip unzip
+      - run: cargo test --locked
+      # Signed ad hoc: the certificate stays on its owner's Mac.
+      - run: scripts/build-${{ runner.os == 'macOS' && 'macos' || 'unix' }}.sh
+      - uses: actions/upload-artifact@v7
+        with:
+          name: rustcommander-${{ matrix.os }}
+          path: |
+            dist/*.tar.gz
+            dist/*.zip
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup update stable --no-self-update
+      - run: scripts/build-windows.ps1 -Test
+      - uses: actions/upload-artifact@v7
+        with:
+          name: rustcommander-windows
+          path: dist/*.zip
+  freebsd:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: vmactions/freebsd-vm@v1
+        with:
+          usesh: true
+          copyback: true
+          prepare: pkg install -y rust pkgconf zip unzip
+          # Not as root, whom no permission stops: one test needs that.
+          run: |
+            pw useradd tester -m
+            chown -R tester .
+            su tester -c 'export CARGO_TARGET_DIR=$HOME/target && cargo test --locked && scripts/build-unix.sh'
+      - uses: actions/upload-artifact@v7
+        with:
+          name: rustcommander-freebsd
+          path: dist/*.tar.gz

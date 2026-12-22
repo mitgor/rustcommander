@@ -167,6 +167,11 @@ mod tests {
         assert!(m("*.TXT", "a.txt") && m("a?c", "abc") && m("a\\*", "a*") && !m("a\\*", "ab") && !m("a", "ab") && m("(x)+", "(x)+"));
         assert!(name_regex("(", false, true).is_err());
     }
+    fn root_link(p: &std::path::Path) {
+        let p = p.to_str().unwrap();
+        let l = Loc::local(format!("{p}/a/loop"));
+        l.fs.symlink(&Loc::local(p).path, &l.path).unwrap();
+    }
     #[test]
     fn finds() {
         let d = tempfile::tempdir().unwrap();
@@ -175,7 +180,7 @@ mod tests {
         for (f, c) in [("a/x.txt", "hello"), ("a/b/y.txt", "World"), ("a/b/.h/z.txt", "world"), ("q.bin", "zz")] {
             std::fs::write(p.join(f), c).unwrap();
         }
-        std::os::unix::fs::symlink(p, p.join("a/loop")).unwrap();
+        root_link(p);
         let root = Loc::local(p.to_str().unwrap());
         let go = |q: Query| {
             let mut v = vec![];

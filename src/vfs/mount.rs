@@ -1,6 +1,19 @@
 //! SMB, NFS and AFP are mounted by macOS itself, exactly like Finder's "Connect to Server".
 use super::url::Url;
 use super::*;
+
+#[cfg(target_os = "macos")]
+pub use netfs::mount;
+
+#[cfg(not(target_os = "macos"))]
+pub fn mount(u: &Url) -> io::Result<Loc> {
+    let how = if cfg!(windows) { "Connect it to a drive letter" } else { "Mount it" };
+    Err(io::Error::new(io::ErrorKind::Unsupported, format!("{how} with your system's tools and open the folder it appears in: {}", u.to_public())))
+}
+
+#[cfg(target_os = "macos")]
+mod netfs {
+use super::*;
 use objc2_core_foundation::{CFArray, CFRetained, CFString, CFURL};
 use std::ffi::c_void;
 use std::ptr::null;
@@ -44,4 +57,5 @@ pub fn mount(u: &Url) -> io::Result<Loc> {
     }
     let s = unsafe { &*(arr.value_at_index(0) as *const CFString) };
     Ok(Loc::local(s.to_string()))
+}
 }

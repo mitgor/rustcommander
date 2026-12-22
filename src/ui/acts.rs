@@ -633,31 +633,7 @@ fn create(p: &Rc<Panel>, l: Loc, name: String, file: Option<()>) {
     let me = Rc::downgrade(p);
     let first = name.trim_matches('/').split('/').next().unwrap_or("").to_string();
     let n = name.clone();
-    spawn(move || -> io::Result<()> {
-        if name.split('/').any(|s| s == ".." || s == ".") {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, fmt("invalid_path", &[&name])));
-        }
-        let _one = jobs::hold(&l);
-        // "a/b/c" creates what is missing on the way.
-        let mut parts: Vec<&str> = name.split('/').filter(|s| !s.is_empty()).collect();
-        let last = parts.pop().unwrap_or("");
-        let mut d = l.clone();
-        for x in parts {
-            d = d.join(x);
-            if d.lookup()?.is_none() {
-                d.fs.mkdir(&d.path).inspect_err(|_| d.fs.discard())?;
-            }
-        }
-        let t = d.join(last);
-        if t.lookup()?.is_some() {
-            return Err(io::Error::new(io::ErrorKind::AlreadyExists, fmt("directory_already_exists", &[last])));
-        }
-        let r = if file.is_some() { t.write_all(b"") } else { t.fs.mkdir(&t.path).and_then(|_| t.fs.commit()) };
-        if r.is_err() {
-            t.fs.discard();
-        }
-        r
-    }, move |r| {
+    spawn(move || jobs::create(&l, &name, file.is_none()), move |r| {
         if let Err(e) = r {
             form::show_io(&fmt(if file.is_some() { "cannot_write_file" } else { "cannot_create_folder" }, &[&n]), &e);
         }

@@ -136,7 +136,7 @@ async fn login(ssh: &mut client::Handle<Check>, user: &str, u: &Url) -> io::Resu
     let e = |e: russh::Error| io::Error::other(e.to_string());
     let hash = ssh.best_supported_rsa_hash().await.map_err(e)?.flatten();
     if let Some(k) = u.opt("key") {
-        let path = k.strip_prefix('~').map(|r| home() + r).unwrap_or(k.into());
+        let path = k.strip_prefix('~').map(|r| home_dir().display().to_string() + r).unwrap_or(k.into());
         let key = keys::load_secret_key(&path, u.opt("passphrase"))
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("Cannot use private key {path}: {e}")))?;
         if ssh.authenticate_publickey(user, PrivateKeyWithHashAlg::new(Arc::new(key), hash)).await.map_err(e)?.success() {
@@ -145,7 +145,11 @@ async fn login(ssh: &mut client::Handle<Check>, user: &str, u: &Url) -> io::Resu
     }
     // A typed password means "use this", so don't burn the server's attempt limit on keys first.
     if u.password.is_empty() {
-        if let Ok(mut agent) = keys::agent::client::AgentClient::connect_env().await {
+        #[cfg(unix)]
+        let agent = keys::agent::client::AgentClient::connect_env().await;
+        #[cfg(windows)]
+        let agent = keys::agent::client::AgentClient::connect_named_pipe(r"\\.\pipe\openssh-ssh-agent").await;
+        if let Ok(mut agent) = agent {
             for id in agent.request_identities().await.unwrap_or_default() {
                 let pk = id.public_key().into_owned();
                 if ssh.authenticate_publickey_with(user, pk, hash, &mut agent).await.is_ok_and(|r| r.success()) {
@@ -154,7 +158,7 @@ async fn login(ssh: &mut client::Handle<Check>, user: &str, u: &Url) -> io::Resu
             }
         }
         for f in ["id_ed25519", "id_ecdsa", "id_rsa"] {
-            let Ok(key) = keys::load_secret_key(format!("{}/.ssh/{f}", home()), None) else { continue };
+            let Ok(key) = keys::load_secret_key(home_dir().join(".ssh").join(f), None) else { continue };
             if ssh.authenticate_publickey(user, PrivateKeyWithHashAlg::new(Arc::new(key), hash)).await.map_err(e)?.success() {
                 return Ok(true);
             }

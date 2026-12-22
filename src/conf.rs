@@ -1,6 +1,6 @@
 //! Preferences, bookmarks, window state and saved passwords.
 use crate::sort::{Column, Sort};
-use crate::vfs::url::Url;
+use crate::vfs::{home_dir, url::Url};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::io;
@@ -8,23 +8,36 @@ use std::path::{Path, PathBuf};
 
 pub fn dir() -> PathBuf {
     let d = std::env::var_os("RUSTCOMMANDER_HOME").map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(crate::vfs::home()).join("Library/Application Support/RustCommander"));
+        .unwrap_or_else(|| {
+            let env = |k: &str| std::env::var_os(k).map(PathBuf::from).filter(|p| p.is_absolute());
+            if cfg!(target_os = "macos") {
+                home_dir().join("Library/Application Support/RustCommander")
+            } else if cfg!(windows) {
+                env("APPDATA").unwrap_or_else(home_dir).join("RustCommander")
+            } else {
+                env("XDG_CONFIG_HOME").unwrap_or_else(|| home_dir().join(".config")).join("rustcommander")
+            }
+        });
     let _ = std::fs::create_dir_all(&d);
     d
 }
 /// The Java app's settings. Only ever read.
 pub fn java_dir() -> PathBuf {
     std::env::var_os("MUCOMMANDER_JAVA_HOME").map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(crate::vfs::home()).join("Library/Preferences/muCommander"))
+        .unwrap_or_else(|| home_dir().join(if cfg!(target_os = "macos") { "Library/Preferences/muCommander" } else { ".mucommander" }))
 }
 
 /// Replaces the file in one step, so a crash cannot leave half a settings file behind.
 pub fn save_atomic(p: &Path, data: &[u8], private: bool) -> io::Result<()> {
     use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
     let tmp = p.with_file_name(crate::vfs::temp_name());
-    let mode = if private { 0o600 } else { 0o644 };
-    let r = std::fs::OpenOptions::new().write(true).create_new(true).mode(mode).open(&tmp)
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut o, if private { 0o600 } else { 0o644 });
+    // On Windows the user's profile is private already.
+    let _ = private;
+    let r = o.open(&tmp)
         .and_then(|mut f| f.write_all(data).and_then(|_| f.sync_all()))
         .and_then(|_| std::fs::rename(&tmp, p));
     if r.is_err() {
@@ -212,12 +225,36 @@ pub fn save_bookmarks(b: &[Bookmark]) -> io::Result<()> {
     save_atomic(&dir().join("bookmarks.xml"), (x + "</bookmarks>\n").as_bytes(), true)
 }
 
-/// Saved servers: the list is a plain file, the secrets are in the login Keychain.
+/// Saved servers: the list is a plain file, the secrets are in the login Keychain. Only macOS has them.
 #[derive(Serialize, Deserialize, Default)]
 struct Saved {
     servers: Vec<String>,
 }
-const SERVICE: &str = "RustCommander";
+#[cfg(target_os = "macos")]
+mod secrets {
+    use security_framework::passwords as p;
+    const SERVICE: &str = "RustCommander";
+    pub fn set(account: &str, secret: &[u8]) -> std::io::Result<()> {
+        p::set_generic_password(SERVICE, account, secret).map_err(std::io::Error::other)
+    }
+    pub fn get(account: &str) -> Option<Vec<u8>> {
+        p::get_generic_password(SERVICE, account).ok()
+    }
+    pub fn delete(account: &str) {
+        let _ = p::delete_generic_password(SERVICE, account);
+    }
+}
+// ponytail: passwords are asked for each time; the `keyring` crate if that gets tiresome.
+#[cfg(not(target_os = "macos"))]
+mod secrets {
+    pub fn set(_: &str, _: &[u8]) -> std::io::Result<()> {
+        crate::vfs::unsupported()
+    }
+    pub fn get(_: &str) -> Option<Vec<u8>> {
+        None
+    }
+    pub fn delete(_: &str) {}
+}
 
 pub fn servers() -> Vec<String> {
     std::fs::read(dir().join("servers.json")).ok().and_then(|b| serde_json::from_slice::<Saved>(&b).ok()).unwrap_or_default().servers
@@ -231,7 +268,7 @@ fn is_secret(k: &str) -> bool {
 pub fn save_credentials(u: &Url) -> io::Result<()> {
     let mut s: Vec<(String, String)> = u.opts.iter().filter(|(k, _)| is_secret(k)).cloned().collect();
     s.push((String::new(), u.password.clone()));
-    security_framework::passwords::set_generic_password(SERVICE, &u.base(), &serde_json::to_vec(&s)?).map_err(io::Error::other)?;
+    secrets::set(&u.base(), &serde_json::to_vec(&s)?)?;
     let mut v = servers();
     v.retain(|x| Url::parse(x).map(|x| x.base()).ok() != Some(u.base()));
     v.insert(0, u.to_public());
@@ -239,7 +276,7 @@ pub fn save_credentials(u: &Url) -> io::Result<()> {
 }
 pub fn forget_credentials(url: &str) -> io::Result<()> {
     if let Ok(u) = Url::parse(url) {
-        let _ = security_framework::passwords::delete_generic_password(SERVICE, &u.base());
+        secrets::delete(&u.base());
     }
     save_servers(servers().into_iter().filter(|s| s != url).collect())
 }
@@ -256,7 +293,7 @@ pub fn with_credentials(mut u: Url) -> Url {
             u.opts.push(o.clone());
         }
     }
-    if let Ok(b) = security_framework::passwords::get_generic_password(SERVICE, &s.base())
+    if let Some(b) = secrets::get(&s.base())
         && let Ok(v) = serde_json::from_slice::<Vec<(String, String)>>(&b)
     {
         for (k, val) in v {

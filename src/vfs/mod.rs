@@ -225,15 +225,18 @@ pub fn parent_of(path: &str) -> Option<&str> {
 
 impl Loc {
     pub fn local(path: impl AsRef<str>) -> Loc {
-        Loc { fs: local::fs(), path: clean(path.as_ref()) }
+        let p = path.as_ref();
+        // `C:\dir` is called `/C:/dir` in here.
+        Loc { fs: local::fs(), path: if cfg!(windows) { clean(&p.replace('\\', "/")) } else { clean(p) } }
     }
     pub fn display(&self) -> String {
         let base = self.fs.base();
         if base.is_empty() {
-            self.path.clone()
+            // `C:/dir`, not `/C:/dir`.
+            self.path.strip_prefix('/').filter(|p| cfg!(windows) && !p.is_empty()).unwrap_or(&self.path).into()
         } else if self.path == "/" && self.fs.container().is_some() {
             base
-        } else if base.starts_with('/') {
+        } else if !base.contains("://") {
             base + &self.path
         } else {
             // Part of a URL: whatever is shown has to lead back here when parsed again.
@@ -397,7 +400,7 @@ pub fn connect(u: &url::Url) -> io::Result<Loc> {
     let mut u = u.clone();
     if u.scheme == "sftp" && u.user.is_empty() {
         // One account, one name: otherwise the same file could look like two.
-        u.user = std::env::var("USER").unwrap_or_default();
+        u.user = std::env::var(if cfg!(windows) { "USERNAME" } else { "USER" }).unwrap_or_default();
     }
     let u = &u;
     let base = u.base();
@@ -424,6 +427,11 @@ pub fn connect(u: &url::Url) -> io::Result<Loc> {
     Ok(Loc { fs, path })
 }
 
+/// `C:\dir` or `C:/dir`, on Windows only.
+pub fn has_drive(text: &str) -> bool {
+    cfg!(windows) && text.as_bytes().get(1) == Some(&b':')
+}
+
 /// Finds what a typed location means: local path (`~` allowed), URL, or a path running through archives.
 pub fn resolve(text: &str) -> io::Result<Loc> {
     let text = text.trim();
@@ -435,7 +443,7 @@ pub fn resolve(text: &str) -> io::Result<Loc> {
         connect(&if open { u } else { crate::conf::with_credentials(u) })?
     } else if let Some(rest) = text.strip_prefix('~').filter(|r| r.is_empty() || r.starts_with('/')) {
         Loc::local(format!("{}{rest}", home()))
-    } else if text.starts_with('/') {
+    } else if text.starts_with('/') || has_drive(text) {
         Loc::local(text)
     } else {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("Invalid path: {text}")));
@@ -443,8 +451,11 @@ pub fn resolve(text: &str) -> io::Result<Loc> {
     through_archives(loc)
 }
 
+pub fn home_dir() -> PathBuf {
+    std::env::home_dir().unwrap_or_else(|| "/".into())
+}
 pub fn home() -> String {
-    std::env::var("HOME").unwrap_or_else(|_| "/".into())
+    Loc::local(home_dir().to_string_lossy()).path
 }
 
 fn through_archives(loc: Loc) -> io::Result<Loc> {
@@ -474,10 +485,14 @@ pub fn temp_name() -> String {
 pub fn temp_dir() -> PathBuf {
     static DIR: OnceLock<PathBuf> = OnceLock::new();
     DIR.get_or_init(|| {
-        use std::os::unix::fs::DirBuilderExt;
-        let d = std::env::temp_dir().join(format!("rustcommander-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
-        std::fs::DirBuilder::new().mode(0o700).create(&d).expect("temp dir");
+        // The time as well: on Linux others can write to /tmp and could have taken the name.
+        let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |t| t.as_nanos());
+        let d = std::env::temp_dir().join(format!("rustcommander-{}-{t}", std::process::id()));
+        #[allow(unused_mut)]
+        let mut b = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
+        b.create(&d).expect("temp dir");
         d
     })
     .clone()
@@ -487,7 +502,7 @@ pub fn temp_file(hint: &str) -> PathBuf {
     static N: AtomicU64 = AtomicU64::new(0);
     let d = temp_dir().join(N.fetch_add(1, Ordering::Relaxed).to_string());
     let _ = std::fs::create_dir_all(&d);
-    d.join(hint.replace('/', "_"))
+    d.join(hint.replace(['/', '\\', ':'], "_"))
 }
 /// Local file with the contents of `loc`: the file itself when local, else a downloaded copy.
 pub fn local_copy(loc: &Loc) -> io::Result<PathBuf> {

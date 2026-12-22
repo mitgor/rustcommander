@@ -6,6 +6,8 @@ pub mod rename;
 pub mod search;
 pub mod sort;
 pub mod theme;
+pub mod tui;
+#[cfg(target_os = "macos")]
+pub mod ui;
 pub mod util;
 pub mod vfs;
-pub mod ui;
