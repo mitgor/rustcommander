@@ -531,13 +531,16 @@ impl Fs for ArchiveFs {
         if st.stamp != Some((e.size, e.mtime)) {
             return Err(io::Error::other("The archive was modified by another program"));
         }
+        // Windows does not replace a file that is still open.
+        st.cursor = None;
         if let Some(p) = self.container.local_path() {
             // Follow links, so that a linked archive is updated rather than replaced.
             let p = std::fs::canonicalize(p)?;
             let tmp = p.with_file_name(temp_name());
             let done = self.rewrite(&st, format, &tmp).and_then(|_| {
+                // For writing: Windows flushes nothing else. So before the permissions, which may forbid it.
+                std::fs::File::options().write(true).open(&tmp)?.sync_all()?;
                 std::fs::set_permissions(&tmp, std::fs::metadata(&p)?.permissions())?;
-                std::fs::File::open(&tmp)?.sync_all()?;
                 std::fs::rename(&tmp, &p)
             });
             if let Err(e) = done {

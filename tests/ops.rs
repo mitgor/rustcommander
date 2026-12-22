@@ -90,9 +90,11 @@ fn copy_move_delete_local() {
     j.verify = true;
     j.transfer(&[item(loc(a.join("d")))], &loc(&b), None, false);
     assert_eq!(tree(&a), tree(&b));
-    // Totals for the progress display: d, one.txt, sub, zwei, empty, link.
-    assert_eq!((ctl.files_total.load(Relaxed), ctl.files_done.load(Relaxed)), (6, 6));
-    assert_eq!(ctl.bytes_total.load(Relaxed), ctl.bytes_done.load(Relaxed));
+    // What is counted for the progress display is what gets done: d, one.txt, sub, zwei, empty, link.
+    let (files, dirs, bytes) = measure(&[item(loc(a.join("d")))], &false.into(), &mut |_, _, _| {});
+    assert_eq!((files + dirs, bytes), (ctl.files_done.load(Relaxed), ctl.bytes_done.load(Relaxed)));
+    // A copy as small as this can be over before the counting is.
+    assert!([0, 6].contains(&ctl.files_total.load(Relaxed)));
     let date = |p: &Path| fs::metadata(p).unwrap().modified().unwrap();
     assert_eq!(date(&a.join("d/one.txt")), date(&b.join("d/one.txt")));
     // Move merges folders; skipped files stay behind together with their folder.
@@ -170,7 +172,7 @@ fn archives_every_format() {
         j.transfer(&[item(loc(p.join("extra")))], &root.join("d"), None, false);
         fs::write(p.join("one.txt"), "ONE").unwrap();
         j.transfer(&[item(loc(p.join("one.txt")))], &root.join("d"), None, true);
-        assert!(!p.join("one.txt").exists());
+        assert!(!p.join("one.txt").exists(), "{name} {:?}", log(&u));
         j.transfer(&[item(root.join("d/sub"))], &root, Some("moved"), true);
         j.delete(&[item(root.join("d/empty"))], false);
         let again = p.join(format!("again-{ext}"));
