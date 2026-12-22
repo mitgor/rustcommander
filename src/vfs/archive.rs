@@ -131,7 +131,7 @@ pub fn set_password(archive: &str, p: &str) {
 /// Apple's libarchive hands out decomposed accents, APFS keeps whatever it was given. Names inside
 /// archives are therefore always compared and stored composed, or "é" could exist twice.
 fn nfc(s: &str) -> String {
-    if s.is_ascii() { s.into() } else { objc2_foundation::NSString::from_str(s).precomposedStringWithCanonicalMapping().to_string() }
+    icu_normalizer::ComposingNormalizerBorrowed::new_nfc().normalize(s).into_owned()
 }
 
 fn not_found(p: &str) -> io::Error {

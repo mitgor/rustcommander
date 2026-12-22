@@ -44,3 +44,16 @@ proprietary server or an external tool).
 - The terminal is Terminal.app, not an embedded one. The folder tree shows the branch of the current folder only.
 - Default keys that differ from Java: Compare folders Alt+Cmd+M, Close tab Cmd+W, Home Shift+Cmd+H.
 - Never run against a real server: FTPS, SMB/NFS/AFP, GCS, Azure, Google Drive, Dropbox, OneDrive, WebHDFS.
+
+## Other systems
+Everything but `src/ui/` builds on Linux, FreeBSD and Windows. What differs is behind `cfg` where it is used: copying
+(`copyfile` or a plain copy), the trash, hidden files, owners, Keychain, network mounts.
+
+| Front end there | Trade-off |
+|---|---|
+| **Terminal, `ratatui` (chosen)** | One file, the same keys, works over ssh. No pictures, no mouse. |
+| GTK or Qt | At home on Linux only; a second and third user interface the size of the Mac one. |
+| egui / Slint everywhere | Would replace the Mac app with something less like a Mac. |
+
+Inside the program `C:\dir` is `/C:/dir`, and `/` lists the drives. `vfs::local::native` turns that into `\\?\C:\dir` and
+refuses names that Windows would read as something else (`..\x`, `a:b`), since they may come from an archive or a server.

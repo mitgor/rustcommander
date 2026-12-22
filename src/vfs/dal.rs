@@ -166,7 +166,9 @@ impl Write for SpoolSink {
 impl Sink for SpoolSink {
     fn finish(self: Box<Self>) -> io::Result<()> {
         // Mapped, not read: uploads can be larger than memory.
-        self.op.write(&self.path, bytes::Bytes::from_owner(Map::new(&self.f)?)).map(drop).map_err(err)
+        // SAFETY: nobody else knows about this file, so nobody changes it meanwhile.
+        let map = unsafe { memmap2::Mmap::map(&self.f)? };
+        self.op.write(&self.path, bytes::Bytes::from_owner(map)).map(drop).map_err(err)
     }
 }
 impl Drop for SpoolSink {
@@ -174,33 +176,6 @@ impl Drop for SpoolSink {
         let _ = std::fs::remove_file(&self.tmp);
     }
 }
-struct Map(*mut libc::c_void, usize);
-// A private read-only mapping of a file nobody else knows about.
-unsafe impl Send for Map {}
-impl Map {
-    fn new(f: &std::fs::File) -> io::Result<Map> {
-        use std::os::fd::AsRawFd;
-        let n = f.metadata()?.len() as usize;
-        if n == 0 {
-            return Ok(Map(std::ptr::null_mut(), 0));
-        }
-        let p = unsafe { libc::mmap(std::ptr::null_mut(), n, libc::PROT_READ, libc::MAP_PRIVATE, f.as_raw_fd(), 0) };
-        if p == libc::MAP_FAILED { Err(io::Error::last_os_error()) } else { Ok(Map(p, n)) }
-    }
-}
-impl AsRef<[u8]> for Map {
-    fn as_ref(&self) -> &[u8] {
-        if self.1 == 0 { &[] } else { unsafe { std::slice::from_raw_parts(self.0.cast(), self.1) } }
-    }
-}
-impl Drop for Map {
-    fn drop(&mut self) {
-        if self.1 > 0 {
-            unsafe { libc::munmap(self.0, self.1) };
-        }
-    }
-}
-
 impl Fs for Dal {
     fn base(&self) -> String {
         self.u.base()

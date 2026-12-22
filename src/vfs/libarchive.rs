@@ -1,8 +1,19 @@
-//! Minimal bindings to the libarchive that ships with macOS (`/usr/lib/libarchive.2.dylib`).
+//! Minimal bindings to libarchive: part of macOS and FreeBSD, a package elsewhere.
 //! The API used here has been stable since libarchive 3.0.
 use std::ffi::{CStr, CString, c_char, c_int, c_long, c_uint, c_void};
+#[cfg(unix)]
+use libc::mode_t;
 use std::io;
 use std::path::Path;
+
+/// `__LA_MODE_T`
+#[cfg(windows)]
+#[allow(non_camel_case_types)]
+type mode_t = u16;
+#[cfg(unix)]
+type Char = c_char;
+#[cfg(windows)]
+type Char = u16;
 
 #[repr(C)]
 pub struct Archive([u8; 0]);
@@ -17,7 +28,8 @@ unsafe extern "C" {
     fn archive_read_support_format_all(a: *mut Archive) -> c_int;
     fn archive_read_support_format_raw(a: *mut Archive) -> c_int;
     fn archive_read_add_passphrase(a: *mut Archive, p: *const c_char) -> c_int;
-    fn archive_read_open_filename(a: *mut Archive, f: *const c_char, block: usize) -> c_int;
+    #[cfg_attr(windows, link_name = "archive_read_open_filename_w")]
+    fn archive_read_open_filename(a: *mut Archive, f: *const Char, block: usize) -> c_int;
     fn archive_read_next_header(a: *mut Archive, e: *mut *mut AEntry) -> c_int;
     fn archive_read_data(a: *mut Archive, buf: *mut c_void, n: usize) -> isize;
     fn archive_read_free(a: *mut Archive) -> c_int;
@@ -30,7 +42,8 @@ unsafe extern "C" {
     fn archive_write_add_filter_bzip2(a: *mut Archive) -> c_int;
     fn archive_write_add_filter_xz(a: *mut Archive) -> c_int;
     fn archive_write_set_options(a: *mut Archive, o: *const c_char) -> c_int;
-    fn archive_write_open_filename(a: *mut Archive, f: *const c_char) -> c_int;
+    #[cfg_attr(windows, link_name = "archive_write_open_filename_w")]
+    fn archive_write_open_filename(a: *mut Archive, f: *const Char) -> c_int;
     fn archive_write_header(a: *mut Archive, e: *mut AEntry) -> c_int;
     fn archive_write_data(a: *mut Archive, b: *const c_void, n: usize) -> isize;
     fn archive_write_finish_entry(a: *mut Archive) -> c_int;
@@ -46,8 +59,8 @@ unsafe extern "C" {
     fn archive_entry_hardlink(e: *mut AEntry) -> *const c_char;
     fn archive_entry_uname(e: *mut AEntry) -> *const c_char;
     fn archive_entry_gname(e: *mut AEntry) -> *const c_char;
-    fn archive_entry_filetype(e: *mut AEntry) -> u16;
-    fn archive_entry_perm(e: *mut AEntry) -> u16;
+    fn archive_entry_filetype(e: *mut AEntry) -> mode_t;
+    fn archive_entry_perm(e: *mut AEntry) -> mode_t;
     fn archive_entry_size(e: *mut AEntry) -> i64;
     fn archive_entry_size_is_set(e: *mut AEntry) -> c_int;
     fn archive_entry_mtime(e: *mut AEntry) -> i64;
@@ -57,11 +70,9 @@ unsafe extern "C" {
     fn archive_entry_set_pathname_utf8(e: *mut AEntry, p: *const c_char);
     fn archive_entry_set_symlink_utf8(e: *mut AEntry, p: *const c_char);
     fn archive_entry_set_filetype(e: *mut AEntry, t: c_uint);
-    fn archive_entry_set_perm(e: *mut AEntry, p: u16);
+    fn archive_entry_set_perm(e: *mut AEntry, p: mode_t);
     fn archive_entry_set_size(e: *mut AEntry, s: i64);
     fn archive_entry_set_mtime(e: *mut AEntry, t: i64, ns: c_long);
-
-    fn setlocale(cat: c_int, l: *const c_char) -> *mut c_char;
 }
 
 const OK: c_int = 0;
@@ -76,7 +87,12 @@ pub const IFLNK: u16 = 0o120000;
 fn init_locale() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| unsafe {
-        setlocale(libc::LC_CTYPE, c"en_US.UTF-8".as_ptr());
+        // Windows knows the last one; not every Linux has the first.
+        for l in [c"en_US.UTF-8", c"C.UTF-8", c".UTF-8"] {
+            if !libc::setlocale(libc::LC_CTYPE, l.as_ptr()).is_null() {
+                break;
+            }
+        }
     });
 }
 
@@ -96,8 +112,13 @@ unsafe fn error(a: *mut Archive) -> io::Error {
     let m = unsafe { text(archive_error_string(a)) }.unwrap_or_else(|| "Archive error".into());
     io::Error::new(io::ErrorKind::InvalidData, m)
 }
+#[cfg(unix)]
 fn cstr(p: &Path) -> io::Result<CString> {
     super::local::cpath(p)
+}
+#[cfg(windows)]
+fn cstr(p: &Path) -> io::Result<Vec<u16>> {
+    Ok(super::local::wide(p))
 }
 
 /// What the header of one archive member says.
@@ -148,7 +169,7 @@ impl Reader {
                     let e = self.e;
                     Ok(Some(Header {
                         path: text(archive_entry_pathname_utf8(e)).or_else(|| text(archive_entry_pathname(e))).unwrap_or_default(),
-                        filetype: archive_entry_filetype(e),
+                        filetype: archive_entry_filetype(e) as u16,
                         size: (archive_entry_size_is_set(e) != 0).then(|| archive_entry_size(e).max(0) as u64),
                         mtime: (archive_entry_mtime_is_set(e) != 0)
                             .then(|| archive_entry_mtime(e) * 1000 + archive_entry_mtime_nsec(e) as i64 / 1_000_000),
@@ -241,7 +262,7 @@ impl Writer {
             let e = archive_entry_new();
             archive_entry_set_pathname_utf8(e, path.as_ptr());
             archive_entry_set_filetype(e, n.filetype as c_uint);
-            archive_entry_set_perm(e, n.mode as u16);
+            archive_entry_set_perm(e, n.mode as mode_t);
             archive_entry_set_size(e, if n.filetype == IFREG { n.size as i64 } else { 0 });
             if let Some(ms) = n.mtime {
                 archive_entry_set_mtime(e, ms.div_euclid(1000), (ms.rem_euclid(1000) * 1_000_000) as c_long);

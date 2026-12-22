@@ -1,6 +1,8 @@
 //! File operations. No UI in here: progress is read from `Ctl`, questions go through `JobUi`.
+use crate::i18n::fmt;
 use crate::vfs::libarchive::{Format, IFDIR, IFLNK, IFREG, NewEntry, Writer};
 use crate::vfs::{self, Entry, Loc, Need};
+#[cfg(target_os = "macos")]
 use std::ffi::c_void;
 use std::io::{self, Read, Write};
 use std::path::Path;
@@ -167,6 +169,29 @@ pub fn try_hold(l: &Loc) -> io::Result<Option<std::sync::MutexGuard<'static, ()>
     }
 }
 
+/// A new folder or empty file. "a/b/c" creates what is missing on the way.
+pub fn create(l: &Loc, name: &str, dir: bool) -> io::Result<()> {
+    if name.split('/').any(|s| s == ".." || s == ".") {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, fmt("invalid_path", &[name])));
+    }
+    let _one = hold(l);
+    let mut parts: Vec<&str> = name.split('/').filter(|s| !s.is_empty()).collect();
+    let last = parts.pop().ok_or(io::ErrorKind::InvalidInput)?;
+    let mut d = l.clone();
+    for x in parts {
+        d = d.join(x);
+        if d.lookup()?.is_none() {
+            d.fs.mkdir(&d.path).inspect_err(|_| d.fs.discard())?;
+        }
+    }
+    let t = d.join(last);
+    if t.lookup()?.is_some() {
+        return Err(io::Error::new(io::ErrorKind::AlreadyExists, fmt("directory_already_exists", &[last])));
+    }
+    let r = if dir { t.fs.mkdir(&t.path).and_then(|_| t.fs.commit()) } else { t.write_all(b"") };
+    r.inspect_err(|_| t.fs.discard())
+}
+
 const COPY_EXISTS_HINT: &str = "Cannot write destination file";
 
 impl<'a> Job<'a> {
@@ -271,17 +296,38 @@ impl<'a> Job<'a> {
         }
     }
 
+    /// Runs `f` while `items` are counted for the progress display. Not on servers, where counting takes long.
+    fn counted(&mut self, items: &[Item], f: impl FnOnce(&mut Self)) {
+        let (ctl, stop) = (self.ctl, AtomicBool::new(false));
+        let was = (ctl.files_done.load(Relaxed), ctl.bytes_done.load(Relaxed));
+        std::thread::scope(|s| {
+            if !items.iter().any(|i| i.0.fs.base().contains("://")) {
+                s.spawn(|| {
+                    let (files, dirs, bytes) = measure(items, &stop, &mut |_, _, _| {});
+                    if !stop.load(Relaxed) {
+                        ctl.files_total.store(was.0 + files + dirs, Relaxed);
+                        ctl.bytes_total.store(was.1 + bytes, Relaxed);
+                    }
+                });
+            }
+            f(self);
+            stop.store(true, Relaxed);
+        });
+    }
+
     /// Copies or moves `items` into `dir`. `new_name` applies when there is exactly one item.
     pub fn transfer(&mut self, items: &[Item], dir: &Loc, new_name: Option<&str>, mv: bool) {
         let archives = dir.fs.container().is_some() || (mv && items.iter().any(|i| i.0.fs.container().is_some()));
         let _one = archives.then(|| ARCHIVE_JOBS.lock().unwrap_or_else(|p| p.into_inner()));
-        for (src, e) in items {
-            if self.ctl.cancelled() {
-                break;
+        self.counted(items, |j| {
+            for (src, e) in items {
+                if j.ctl.cancelled() {
+                    break;
+                }
+                let dst = dir.join(new_name.filter(|_| items.len() == 1).unwrap_or(&e.name));
+                j.one(src, e, dst, mv);
             }
-            let dst = dir.join(new_name.filter(|_| items.len() == 1).unwrap_or(&e.name));
-            self.one(src, e, dst, mv);
-        }
+        });
         self.settle(items.first().map(|i| &i.0).filter(|_| mv), Some(dir));
     }
 
@@ -322,6 +368,8 @@ impl<'a> Job<'a> {
             return true;
         }
         let done = if e.link {
+            // Counted with what it points to.
+            self.ctl.bytes_done.fetch_add(e.size.unwrap_or(0), Relaxed);
             self.link(src, &dst, there.is_some())
         } else if e.dir {
             self.folder(src, e, &dst, merge, mv)
@@ -640,19 +688,30 @@ impl<R: Read> Read for Hashing<R> {
     }
 }
 
+/// What a file is, no matter what it is called.
+#[cfg(unix)]
+fn id(m: std::fs::Metadata) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    Some((m.dev(), m.ino()))
+}
+/// Windows does not tell as easily; there the full names have to do.
+#[cfg(windows)]
+fn id(_: std::fs::Metadata) -> Option<(u64, u64)> {
+    None
+}
+
 /// The same directory entry, however it is spelled.
 fn same_entry(a: &Loc, b: &Loc) -> bool {
-    use std::os::unix::fs::MetadataExt;
     if a == b {
         return true;
     }
-    match (a.local_path(), b.local_path()) {
-        (Some(x), Some(y)) => match (std::fs::symlink_metadata(x), std::fs::symlink_metadata(y)) {
-            (Ok(x), Ok(y)) => x.dev() == y.dev() && x.ino() == y.ino(),
-            _ => false,
-        },
-        _ => false,
+    let (Some(a), Some(b)) = (a.local_path(), b.local_path()) else { return false };
+    let (Ok(x), Ok(y)) = (std::fs::symlink_metadata(&a), std::fs::symlink_metadata(&b)) else { return false };
+    if cfg!(windows) {
+        let full = |p: &Path| Some((p.parent()?.canonicalize().ok()?, p.file_name()?.to_string_lossy().to_lowercase()));
+        return full(&a).is_some_and(|x| Some(x) == full(&b));
     }
+    id(x) == id(y)
 }
 
 /// The same contents: also true when one is a link to the other.
@@ -662,18 +721,17 @@ fn same_file(a: &Loc, b: &Loc) -> bool {
 
 /// Would writing `dst` write into `src`? Sees through links, upper/lower case and archives.
 fn inside(src: &Loc, dst: &Loc) -> bool {
-    use std::os::unix::fs::MetadataExt;
     if src.contains(dst) {
         return true;
     }
     let Some(s) = src.fs.real_path(&src.path) else { return false };
-    let id = src.local_path().and_then(|p| std::fs::metadata(p).ok()).map(|m| (m.dev(), m.ino()));
+    let me = src.local_path().and_then(|p| std::fs::metadata(p).ok()).and_then(id);
     let mut l = Some(dst.clone());
     while let Some(x) = l {
         let real = x.same_fs(src).then(|| x.fs.real_path(&x.path).or_else(|| x.parent().and_then(|p| p.fs.real_path(&p.path)))).flatten();
         if let Some(d) = real {
-            let same = |a: &Path| id.is_some() && std::fs::metadata(a).ok().map(|m| (m.dev(), m.ino())) == id;
-            if d == s || d.starts_with(&format!("{s}/")) || (id.is_some() && Path::new(&d).ancestors().any(same)) {
+            let same = |a: &Path| std::fs::metadata(a).ok().and_then(id) == me;
+            if d == s || d.starts_with(&format!("{s}/")) || (me.is_some() && Path::new(&d).ancestors().any(same)) {
                 return true;
             }
         }
@@ -683,6 +741,7 @@ fn inside(src: &Loc, dst: &Loc) -> bool {
 }
 
 /// Finder's "Locked" is copied along, and would keep the finished copy from getting its name.
+#[cfg(target_os = "macos")]
 fn unlock(p: &Path) -> Option<u32> {
     use std::os::macos::fs::MetadataExt;
     const LOCKED: u32 = 0x2 | 0x4; // UF_IMMUTABLE | UF_APPEND
@@ -692,11 +751,19 @@ fn unlock(p: &Path) -> Option<u32> {
         f
     })
 }
+#[cfg(target_os = "macos")]
 fn set_flags(p: &Path, f: u32) {
     if let Ok(c) = vfs::local::cpath(p) {
         unsafe { libc::chflags(c.as_ptr(), f) };
     }
 }
+
+#[cfg(not(target_os = "macos"))]
+fn unlock(_: &Path) -> Option<u32> {
+    None
+}
+#[cfg(not(target_os = "macos"))]
+fn set_flags(_: &Path, _: u32) {}
 
 fn copy_file(ctl: &Ctl, src: &Loc, e: &Entry, dst: &Loc, there: Option<&Entry>, append: bool) -> io::Result<()> {
     if there.is_some_and(|t| t.dir) {
@@ -713,13 +780,14 @@ fn copy_file(ctl: &Ctl, src: &Loc, e: &Entry, dst: &Loc, there: Option<&Entry>, 
                 let mut w = std::fs::File::create(&tmp)?;
                 check_len(e, ctl.pump(&mut r, &mut w)?)?;
                 w.sync_all()?;
-                let (t, l) = (tmp.to_string_lossy(), vfs::local::fs());
+                #[cfg(unix)]
                 if let Some(m) = e.mode.filter(|m| *m != 0) {
+                    use std::os::unix::fs::PermissionsExt;
                     // Never import setuid/setgid from an archive or a server.
-                    l.set_mode(&t, m & 0o777 | 0o200)?;
+                    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(m & 0o777 | 0o200))?;
                 }
                 if let Some(ms) = e.mtime {
-                    l.set_mtime(&t, ms)?;
+                    vfs::local::set_mtime(&tmp, ms)?;
                 }
                 Ok(())
             })(),
@@ -768,7 +836,34 @@ fn check_len(e: &Entry, n: u64) -> io::Result<()> {
     }
 }
 
+/// `dst` is new. Contents, dates, permissions and extended attributes.
+#[cfg(not(target_os = "macos"))]
+fn native_copy(ctl: &Ctl, src: &Path, dst: &Path) -> io::Result<()> {
+    let m = std::fs::metadata(src)?;
+    if !m.is_file() {
+        // Reading a pipe or a device could go on for ever.
+        return Err(io::Error::new(io::ErrorKind::Unsupported, format!("{} is not a regular file", src.display())));
+    }
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create_new(true);
+    // Private until it has the permissions of the original.
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+    let mut w = o.open(dst)?;
+    // ponytail: every byte is copied; FICLONE or copy_file_range would be faster on btrfs and XFS.
+    let n = ctl.pump(&mut std::fs::File::open(src)?, &mut w)?;
+    if n < m.len() {
+        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, format!("{}: only {n} of {} bytes could be read", src.display(), m.len())));
+    }
+    // Close before the dates are set, or closing would change them.
+    w.set_modified(m.modified()?)?;
+    drop(w);
+    vfs::local::copy_metadata(src, dst)?;
+    std::fs::set_permissions(dst, m.permissions())
+}
+
 /// copyfile(3): APFS clones when possible, and keeps ACLs, extended attributes and tags.
+#[cfg(target_os = "macos")]
 fn native_copy(ctl: &Ctl, src: &Path, dst: &Path) -> io::Result<()> {
     struct Cx<'a> {
         ctl: &'a Ctl,
@@ -818,10 +913,37 @@ fn native_copy(ctl: &Ctl, src: &Path, dst: &Path) -> io::Result<()> {
     }
 }
 
+#[cfg(target_os = "macos")]
 pub fn move_to_trash(p: &Path) -> io::Result<()> {
     use objc2_foundation::{NSFileManager, NSString, NSURL};
     let url = NSURL::fileURLWithPath(&NSString::from_str(&p.to_string_lossy()));
     NSFileManager::defaultManager().trashItemAtURL_resultingItemURL_error(&url, None).map_err(|e| io::Error::other(e.localizedDescription().to_string()))
+}
+
+/// GLib knows where the trash of each disk is.
+#[cfg(all(unix, not(target_os = "macos")))]
+pub fn move_to_trash(p: &Path) -> io::Result<()> {
+    let o = std::process::Command::new("gio").arg("trash").arg("--").arg(p).stdin(std::process::Stdio::null()).output().map_err(|e| match e.kind() {
+        io::ErrorKind::NotFound => io::Error::new(e.kind(), "`gio` (part of GLib) is needed for the trash. Without it, files can only be deleted for good."),
+        _ => e,
+    })?;
+    if o.status.success() { Ok(()) } else { Err(io::Error::other(String::from_utf8_lossy(&o.stderr).trim().to_string())) }
+}
+#[cfg(windows)]
+pub fn move_to_trash(p: &Path) -> io::Result<()> {
+    use windows_sys::Win32::UI::Shell::*;
+    let mut from = vfs::local::wide(&vfs::local::plain(p));
+    // The list ends with an empty name.
+    from.push(0);
+    let mut op: SHFILEOPSTRUCTW = unsafe { std::mem::zeroed() };
+    (op.wFunc, op.pFrom) = (FO_DELETE, from.as_ptr());
+    // Windows asks by itself before it deletes something the Recycle Bin cannot take.
+    op.fFlags = (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_WANTNUKEWARNING) as u16;
+    match unsafe { SHFileOperationW(&mut op) } {
+        0 if op.fAnyOperationsAborted == 0 => Ok(()),
+        0 => Err(io::Error::new(io::ErrorKind::Interrupted, "Cancelled")),
+        e => Err(io::Error::other(format!("The Recycle Bin did not take it (error {e:#x})"))),
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -912,7 +1034,9 @@ pub fn destination(text: &str, base: &Loc, single: bool) -> io::Result<(Loc, Opt
     if t.is_empty() {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "Empty path"));
     }
-    let full = t.starts_with(['/', '~']) || t.contains("://");
+    let unix = t.replace('\\', "/");
+    let t = if cfg!(windows) && !t.contains("://") { &unix } else { t };
+    let full = t.starts_with(['/', '~']) || t.contains("://") || vfs::has_drive(t);
     let bad = || io::Error::new(io::ErrorKind::NotFound, format!("This folder doesn't exist: {t}"));
     if !full && !t.contains('/') && t != "." && t != ".." {
         // A bare name: a folder here, or a new name for the file.

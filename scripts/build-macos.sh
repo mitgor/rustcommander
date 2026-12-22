@@ -1,5 +1,5 @@
 #!/bin/bash
-# Builds dist/RustCommander.app and a zip of it. Usage: scripts/bundle.sh [signing identity]
+# Builds dist/RustCommander.app and a zip of it. Usage: scripts/build-macos.sh [signing identity]
 # With NOTARY_PROFILE (see `xcrun notarytool store-credentials`) Apple notarizes it as well.
 set -euo pipefail
 cd "$(dirname "$0")/.."

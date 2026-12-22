@@ -48,7 +48,7 @@ fn item(l: Loc) -> Item {
 fn tree(p: &Path) -> BTreeMap<String, String> {
     fn go(b: &Path, p: &Path, m: &mut BTreeMap<String, String>) {
         for e in fs::read_dir(p).unwrap().flatten() {
-            let (p, k) = (e.path(), e.path().strip_prefix(b).unwrap().to_str().unwrap().to_string());
+            let (p, k) = (e.path(), e.path().strip_prefix(b).unwrap().to_str().unwrap().replace('\\', "/"));
             let t = e.file_type().unwrap();
             if t.is_symlink() {
                 m.insert(k, format!("-> {}", fs::read_link(&p).unwrap().display()));
@@ -64,12 +64,17 @@ fn tree(p: &Path) -> BTreeMap<String, String> {
     go(p, p, &mut m);
     m
 }
+fn link(to: impl AsRef<Path>, at: impl AsRef<Path>) {
+    let (to, l) = (to.as_ref(), loc(at));
+    let to = if to.is_absolute() { loc(to).path } else { to.to_str().unwrap().into() };
+    l.fs.symlink(&to, &l.path).unwrap();
+}
 fn sample(p: &Path) {
     fs::create_dir_all(p.join("d/sub")).unwrap();
     fs::write(p.join("d/one.txt"), "one").unwrap();
     fs::write(p.join("d/sub/zwei ü.txt"), "zwei").unwrap();
     fs::write(p.join("d/empty"), "").unwrap();
-    std::os::unix::fs::symlink("one.txt", p.join("d/link")).unwrap();
+    link("one.txt", p.join("d/link"));
 }
 
 #[test]
@@ -85,6 +90,9 @@ fn copy_move_delete_local() {
     j.verify = true;
     j.transfer(&[item(loc(a.join("d")))], &loc(&b), None, false);
     assert_eq!(tree(&a), tree(&b));
+    // Totals for the progress display: d, one.txt, sub, zwei, empty, link.
+    assert_eq!((ctl.files_total.load(Relaxed), ctl.files_done.load(Relaxed)), (6, 6));
+    assert_eq!(ctl.bytes_total.load(Relaxed), ctl.bytes_done.load(Relaxed));
     let date = |p: &Path| fs::metadata(p).unwrap().modified().unwrap();
     assert_eq!(date(&a.join("d/one.txt")), date(&b.join("d/one.txt")));
     // Move merges folders; skipped files stay behind together with their folder.
@@ -102,7 +110,7 @@ fn copy_move_delete_local() {
     assert!(tree(&b).is_empty() && c.join("renamed/sub/zwei ü.txt").exists());
     // Deleting a folder removes links, never what they point to.
     fs::write(t.path().join("keep"), "k").unwrap();
-    std::os::unix::fs::symlink(t.path(), c.join("renamed/up")).unwrap();
+    link(t.path(), c.join("renamed/up"));
     j.delete(&[item(loc(c.join("renamed")))], false);
     assert!(tree(&c).is_empty() && t.path().join("keep").exists());
     assert!(log(&u).iter().all(|l| l == "Exists"), "{:?}", log(&u));
@@ -190,10 +198,15 @@ fn nested_and_foreign_archives() {
     j.pack(&[item(loc(p.join("in.tar.gz")))], &loc(p.join("out.zip")), PACK_FORMATS[0].2);
     let l = resolve(&format!("{}/out.zip/in.tar.gz/d/one.txt", p.display())).unwrap();
     assert_eq!(l.read_all().unwrap(), b"one");
-    assert_eq!(l.display(), format!("{}/out.zip/in.tar.gz/d/one.txt", p.display()));
+    assert_eq!(l.display(), format!("{}/out.zip/in.tar.gz/d/one.txt", loc(p).display()));
     // Changing the inner archive updates the outer one on disk.
     fs::write(p.join("new"), "N").unwrap();
     j.transfer(&[item(loc(p.join("new")))], &l.parent().unwrap(), None, false);
+    assert_eq!(l.parent().unwrap().join("new").read_all().unwrap(), b"N");
+    if cfg!(windows) {
+        // The rest needs zip and gzip.
+        return;
+    }
     assert!(std::process::Command::new("unzip").args(["-qo", "out.zip", "in.tar.gz", "-d", "x"]).current_dir(p).status().unwrap().success());
     let o = std::process::Command::new("tar").args(["-xOf", "x/in.tar.gz", "d/new"]).current_dir(p).output().unwrap();
     assert_eq!(o.stdout, b"N");
@@ -218,10 +231,12 @@ fn failures_keep_data() {
     let (ctl, u) = (Ctl::default(), user(OnExists::Overwrite));
     let mut j = Job::new(&ctl, &u);
     j.pack(&[item(loc(p.join("d")))], &loc(p.join("a.zip")), PACK_FORMATS[0].2);
+    fs::write(p.join("src"), "precious").unwrap();
+    #[cfg(unix)]
+    {
     let good = fs::read(p.join("a.zip")).unwrap();
     let root = loc(p.join("a.zip")).open_archive().unwrap();
     // The folder is read-only, so the new archive cannot be written: the move must not delete its source.
-    fs::write(p.join("src"), "precious").unwrap();
     use std::os::unix::fs::PermissionsExt;
     fs::set_permissions(p, fs::Permissions::from_mode(0o555)).unwrap();
     j.transfer(&[item(loc(p.join("src")))], &root, None, true);
@@ -230,6 +245,7 @@ fn failures_keep_data() {
     assert_eq!(fs::read(p.join("src")).unwrap(), b"precious");
     assert_eq!(fs::read(p.join("a.zip")).unwrap(), good);
     assert!(root.join("src").lookup().unwrap().is_none());
+    }
     // A truncated archive reports an error and leaves no partial file.
     fs::write(p.join("cut.tar"), "").unwrap();
     fs::write(p.join("big"), vec![7u8; 100_000]).unwrap();
@@ -276,9 +292,9 @@ fn split_combine_digest_attributes() {
     assert!(d(Algo::Sha256).starts_with("ba7816bf"));
     fs::create_dir(p.join("dir")).unwrap();
     fs::write(p.join("dir/x"), "").unwrap();
-    j.attributes(&[item(loc(p.join("dir")))], Some((0o700, 0o777)), Some(1_000_000_000_000), true);
+    j.attributes(&[item(loc(p.join("dir")))], Some((0o700, 0o777)).filter(|_| cfg!(unix)), Some(1_000_000_000_000), true);
     let e = loc(p.join("dir/x")).stat().unwrap();
-    assert_eq!((e.mode, e.mtime), (Some(0o700), Some(1_000_000_000_000)));
+    assert_eq!((e.mode, e.mtime), (Some(0o700).filter(|_| cfg!(unix)), Some(1_000_000_000_000)));
     j.batch_rename(&loc(p), vec![("abc".into(), "joined".into()), ("joined".into(), "abc".into())]);
     assert_eq!(fs::read(p.join("joined")).unwrap(), b"abc");
     assert!(log(&u).is_empty(), "{:?}", log(&u));
@@ -289,7 +305,7 @@ fn destinations() {
     let t = tempfile::tempdir().unwrap();
     fs::create_dir(t.path().join("sub")).unwrap();
     let b = loc(t.path());
-    let d = |s: &str, single| destination(s, &b, single).map(|(l, n)| (l.display().replace(&b.path, ""), n)).ok();
+    let d = |s: &str, single| destination(s, &b, single).map(|(l, n)| (l.display().replace(&b.display(), ""), n)).ok();
     assert_eq!(d("sub", true), Some(("/sub".into(), None)));
     assert_eq!(d("new", true), Some(("".into(), Some("new".into()))));
     assert_eq!(d("new", false), None);
@@ -299,11 +315,13 @@ fn destinations() {
     assert_eq!(d("sub/new/", true), None);
 }
 
+#[cfg(unix)]
 fn sh(dir: &Path, cmd: &str) {
     assert!(std::process::Command::new("sh").arg("-c").arg(cmd).current_dir(dir).output().unwrap().status.success(), "{cmd}");
 }
 
 /// Each of these once lost or damaged files.
+#[cfg(unix)]
 #[test]
 fn review_findings() {
     let t = tempfile::tempdir().unwrap();
@@ -324,8 +342,9 @@ fn review_findings() {
     // A folder into itself through a link and in other case.
     fs::create_dir_all(p.join("data/x")).unwrap();
     fs::write(p.join("data/x/f"), "f").unwrap();
-    std::os::unix::fs::symlink(p.join("data/x"), p.join("link")).unwrap();
-    for way in ["link", "DATA/X"] {
+    link(p.join("data/x"), p.join("link"));
+    // The second only where upper and lower case are the same.
+    for way in ["link", "DATA/X"].into_iter().filter(|w| p.join(w).exists()) {
         for mv in [false, true] {
             let u = user(OnExists::Overwrite);
             Job::new(&ctl, &u).transfer(&[item(loc(p.join("data/x")))], &loc(p.join(way)), None, mv);
@@ -335,32 +354,44 @@ fn review_findings() {
     assert_eq!(tree(&p.join("data")).len(), 2);
     // A file onto a link to itself.
     fs::create_dir(p.join("o")).unwrap();
-    std::os::unix::fs::symlink(p.join("data/x/f"), p.join("o/f")).unwrap();
+    link(p.join("data/x/f"), p.join("o/f"));
     let u = user(OnExists::Overwrite);
     Job::new(&ctl, &u).transfer(&[item(loc(p.join("data/x/f")))], &loc(p.join("o")), None, true);
     assert_eq!((log(&u), fs::read_to_string(p.join("data/x/f")).unwrap()), (vec!["SameFile".into()], "f".into()));
 
     // A failed save leaves the old file, a good one keeps its mode and writes through links.
     let f = p.join("data/x/f");
-    sh(p, "chmod 640 data/x/f; xattr -w user.t v data/x/f");
+    let mode = |n: &str| loc(p.join(n)).stat().unwrap().mode.unwrap();
+    sh(p, "chmod 640 data/x/f");
+    #[cfg(target_os = "macos")]
+    sh(p, "xattr -w user.t v data/x/f");
+    #[cfg(not(target_os = "macos"))]
+    let has_attributes = xattr::set(&f, "user.t", b"v").is_ok();
     assert!(loc(&f).store(&mut |w| w.write_all(b"half").and(Err(io::Error::other("no")))).is_err());
     assert_eq!((fs::read_to_string(&f).unwrap(), fs::read_dir(p.join("data/x")).unwrap().count()), ("f".into(), 1));
     loc(p.join("o/f")).write_all(b"new").unwrap();
     assert!(p.join("o/f").is_symlink());
-    sh(p, "test $(stat -f %Lp data/x/f) = 640 && test $(cat data/x/f) = new && test $(xattr -p user.t data/x/f) = v");
+    assert_eq!((mode("data/x/f"), fs::read_to_string(&f).unwrap().as_str()), (0o640, "new"));
+    #[cfg(target_os = "macos")]
+    sh(p, "test $(xattr -p user.t data/x/f) = v");
+    #[cfg(not(target_os = "macos"))]
+    assert!(!has_attributes || xattr::get(&f, "user.t").unwrap().as_deref() == Some(b"v"));
 
     // Links are not followed by a recursive change of permissions.
     fs::create_dir(p.join("m")).unwrap();
-    std::os::unix::fs::symlink(p.join("data"), p.join("m/out")).unwrap();
+    link(p.join("data"), p.join("m/out"));
     Job::new(&ctl, &user(OnExists::Skip)).attributes(&[item(loc(p.join("m")))], Some((0o700, 0o777)), None, true);
-    sh(p, "test $(stat -f %Lp m) = 700 && test $(stat -f %Lp data) = 755");
+    assert_eq!((mode("m"), mode("data")), (0o700, 0o755));
 
     // Files locked in the Finder.
+    #[cfg(target_os = "macos")]
+    {
     sh(p, "echo l > locked; chflags uchg locked");
     let u = user(OnExists::Overwrite);
     Job::new(&ctl, &u).transfer(&[item(loc(p.join("locked")))], &loc(p.join("m")), None, false);
     sh(p, "test $(cat m/locked) = l && ls -lO m/locked | grep -q uchg && test $(ls -A m | wc -l) = 2; r=$?; chflags nouchg locked m/locked; exit $r");
     assert!(log(&u).is_empty());
+    }
 
     // Links overwrite files, but never folders.
     sh(p, "mkdir s d2; ln -s nowhere s/k; mkdir d2/k; echo keep > d2/k/file");
@@ -371,6 +402,7 @@ fn review_findings() {
     assert_eq!(tree(&p.join("d3")), BTreeMap::from([("k".to_string(), "-> nowhere".to_string())]));
 }
 
+#[cfg(unix)]
 #[test]
 fn archive_review_findings() {
     let t = tempfile::tempdir().unwrap();

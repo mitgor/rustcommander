@@ -1,33 +1,41 @@
 # RustCommander
 
 A two-panel file manager for the keyboard: a port of
-[muCommander](https://github.com/mucommander/mucommander) from Java to Rust, as a native Mac app.
+[muCommander](https://github.com/mucommander/mucommander) from Java to Rust. A native Mac app, and a
+terminal program on Linux, FreeBSD and Windows.
 
 - Copy, move, rename, pack, split, compare and search, with muCommander's shortcuts, themes and 27 languages
 - Archives open like folders: zip, tar and 7z can be changed, rar, iso and others read
-- SFTP, FTP(S), WebDAV, S3 and other cloud storage; SMB, NFS and AFP mounted by macOS
+- SFTP, FTP(S), WebDAV, S3 and other cloud storage; SMB, NFS and AFP mounted by macOS (elsewhere: mount them yourself)
 - Viewer for text, images, PDF and hex, and a text editor
 
 **Early version.** SFTP, FTP, WebDAV and S3 are tested against local servers. FTPS, SMB, NFS, AFP, Google
 Cloud Storage, Azure, Google Drive, Dropbox, OneDrive and WebHDFS are written but have never met a real
 server. Try it on copies first.
 
+## Systems
+
+| | |
+|---|---|
+| macOS | A native Mac app |
+| Linux, FreeBSD, Windows | Two panels in the terminal: browse, view, edit, copy, move, rename, pack, delete, archives and servers. `rustcommander --tui` on a Mac |
+
+Search, split, compare, batch rename and the other tools are only in the Mac app so far. Shortcuts are the same,
+with Ctrl for Cmd; F1 lists them.
+
 ## Build and run
 
-Needs a current Rust from <https://rustup.rs> (2024 edition) and Xcode's command line tools.
-
     cargo run
-    scripts/bundle.sh         # dist/RustCommander.app
+    scripts/build-macos.sh        # macOS: dist/RustCommander.app
+    scripts/build-unix.sh         # Linux, FreeBSD
+    scripts\build-windows.ps1     # Windows
 
-The bundle asks for macOS 13 or later; only macOS 27 on Apple silicon has been tried.
+What each system needs, signing and notarization: [docs/BUILDING.md](docs/BUILDING.md). The Mac app asks for macOS 13
+or later; only macOS 27 on Apple silicon has been used in earnest.
 
-`scripts/bundle.sh "Developer ID Application: …"` signs with your certificate instead of ad hoc. With
-`NOTARY_PROFILE=name` (made with `xcrun notarytool store-credentials name`) it also has Apple notarize
-the app, which other people's Macs require for downloads.
-
-Settings are in `~/Library/Application Support/RustCommander`. On first start, preferences and bookmarks
-of muCommander are read from `~/Library/Preferences/muCommander`; that folder is never written to.
-Passwords go to the Keychain.
+Settings are in `~/Library/Application Support/RustCommander`, `~/.config/rustcommander` or `%APPDATA%\RustCommander`.
+On first start, preferences and bookmarks of muCommander are read from its own folder, which is never written to.
+On macOS passwords can go to the Keychain; elsewhere they are asked for each time.
 
 ## Source
 
@@ -38,6 +46,7 @@ Passwords go to the Keychain.
 | `src/{search,rename,sort}.rs` | Find, batch rename masks, column order |
 | `src/{conf,theme,i18n,actions}.rs` | Preferences, themes, translations, actions and shortcuts |
 | `src/ui/` | AppKit front end |
+| `src/tui.rs` | Terminal front end |
 | `docs/design.md` | Why it is built this way |
 
     cargo test                          # logic and file operations in temporary folders
