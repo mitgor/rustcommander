@@ -1,0 +1,46 @@
+# Design
+
+A port of the Java muCommander to Rust that a muCommander user can pick up without relearning.
+
+## Goals
+- Same behaviour a muCommander user has in their fingers: two panels, tabs, marks, quick search,
+  original macOS keymap, command bar, themes, translations, job collision/error semantics.
+- One VFS under everything: local, archives (nested too), remote servers.
+- Never lose data: overwrite and archive edits go through a temp file + rename; a move only
+  deletes the source after the destination is safely committed.
+
+## Non-goals
+Java look & feels, OSGi plug-ins; vSphere, oVirt, Docker registry, ADB and libguestfs back-ends (each needs a
+proprietary server or an external tool).
+
+## Approaches considered
+| UI | Trade-off |
+|---|---|
+| **AppKit through `objc2` (chosen)** | Native tables, menus, Quick Look, dark mode, accessibility. More verbose. |
+| egui / Slint | Faster to write, but not a Mac app: own text, own menus, own focus rules. |
+| Tauri / web | A browser engine for two lists. |
+
+| Archives | Trade-off |
+|---|---|
+| **macOS's own `libarchive` (chosen)** | zip, tar.*, 7z, rar, iso, cpio, ar/deb, rpm, xar, cab with one small FFI file. |
+| One crate per format | ~10 dependencies, uneven quality, no rar. |
+
+| Remote | Trade-off |
+|---|---|
+| SFTP `russh`, FTP(S) `suppaftp`, object/cloud stores `opendal`, SMB/NFS/AFP mounted by macOS (NetFS) | Each is the least code for full behaviour. OpenDAL's own sftp has no password login and its ftp no rename. |
+
+## Shape
+- `src/vfs/` `Fs` trait + `Loc` (file system + path); `local`, `archive`, `sftp`, `ftp`, `dal`.
+- `src/jobs.rs` copy/move/delete/pack/split/combine/... UI-free; questions go through `JobUi`.
+- `src/{search,rename,sort,...}.rs` pure logic, unit-tested against the Java semantics.
+- `src/ui/` AppKit only. Slow work is on threads, results come back via the main run loop.
+- Settings: `~/Library/Application Support/RustCommander/`. The Java app's folder is only ever
+  **read** (bookmarks, user themes, keymap-compatible defaults). Passwords live in the Keychain.
+
+## Details
+- Whole files are written through `Loc::store` (temp name, then rename) wherever a write is visible
+  while it runs; object stores commit on finish and abort otherwise.
+- One lock (`jobs::hold`) covers every change inside archives.
+- The terminal is Terminal.app, not an embedded one. The folder tree shows the branch of the current folder only.
+- Default keys that differ from Java: Compare folders Alt+Cmd+M, Close tab Cmd+W, Home Shift+Cmd+H.
+- Never run against a real server: FTPS, SMB/NFS/AFP, GCS, Azure, Google Drive, Dropbox, OneDrive, WebHDFS.

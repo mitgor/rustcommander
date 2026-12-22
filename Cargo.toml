@@ -1,0 +1,47 @@
+[package]
+name = "rustcommander"
+version = "0.1.0"
+edition = "2024"
+authors = ["mitgor"]
+license = "GPL-3.0-or-later"
+repository = "https://github.com/mitgor/rustcommander"
+description = "Two-panel file manager, a Rust port of muCommander"
+
+[dependencies]
+libc = "0.2"
+regex = "1"
+bytes = "1.9"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+roxmltree = "0.21"
+md-5 = "0.10"
+sha1 = "0.10"
+sha2 = "0.10"
+crc32fast = "1"
+adler2 = "2"
+encoding_rs = "0.8"
+security-framework = "3"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "time"] }
+russh = { version = "0.66", default-features = false, features = ["ring", "flate2", "cipher-aes-ctr", "cipher-aes-gcm", "kex-ecdh", "kex-dh", "key-ecdsa", "key-rsa", "key-encryption", "hash-sha1"] }
+russh-sftp = "4"
+suppaftp = { version = "13", features = ["native-tls"] }
+opendal = { version = "0.60", default-features = false, features = ["blocking", "auto-register-services", "executors-tokio", "http-transport-reqwest-native-tls", "layers-retry", "layers-timeout", "reqsign-rustcrypto", "services-s3", "services-gcs", "services-gdrive", "services-dropbox", "services-onedrive", "services-webdav", "services-webhdfs", "services-azblob", "services-http"] }
+block2 = "0.6"
+objc2 = "0.6"
+objc2-foundation = "0.3"
+objc2-app-kit = "0.3"
+objc2-core-foundation = "0.3"
+objc2-pdf-kit = "0.3"
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+[profile.release]
+lto = "thin"
+strip = true

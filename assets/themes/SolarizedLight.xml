@@ -1,0 +1,166 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<theme>
+    <file_table>
+        <normal>
+            <background color="fdf6e3"/>
+            <inactive_background color="fdf6e3"/>
+        </normal>
+        <selected>
+            <background color="1c6ea4"/>
+            <inactive_background color="eee8d5"/>
+        </selected>
+        <inactive_outline color="93a1a1"/>
+        <alternate>
+            <background color="fdf6e3"/>
+            <inactive_background color="fdf6e3"/>
+        </alternate>
+        <unmatched>
+        </unmatched>
+        <hidden>
+            <normal>
+                <foreground color="839496"/>
+                <inactive_foreground color="839496"/>
+            </normal>
+            <selected>
+                <foreground color="fefefe"/>
+                <inactive_foreground color="657b83"/>
+            </selected>
+        </hidden>
+        <folder>
+            <normal>
+                <foreground color="8a6800"/>
+                <inactive_foreground color="8a6800"/>
+            </normal>
+            <selected>
+                <foreground color="fefefe"/>
+                <inactive_foreground color="806000"/>
+            </selected>
+        </folder>
+        <archive>
+            <normal>
+                <foreground color="586e75"/>
+                <inactive_foreground color="586e75"/>
+            </normal>
+            <selected>
+                <foreground color="fefefe"/>
+                <inactive_foreground color="586e75"/>
+            </selected>
+        </archive>
+        <symlink>
+            <normal>
+                <foreground color="1c6ea4"/>
+                <inactive_foreground color="1c6ea4"/>
+            </normal>
+            <selected>
+                <foreground color="fefefe"/>
+                <inactive_foreground color="1c6ea4"/>
+            </selected>
+        </symlink>
+        <marked>
+            <normal>
+                <foreground color="dc322f"/>
+                <inactive_foreground color="dc322f"/>
+            </normal>
+            <selected>
+                <foreground color="ffe680"/>
+                <inactive_foreground color="c02825"/>
+            </selected>
+        </marked>
+        <executable>
+            <normal>
+            </normal>
+            <selected>
+            </selected>
+        </executable>
+        <file>
+            <normal>
+                <foreground color="586e75"/>
+                <inactive_foreground color="586e75"/>
+            </normal>
+            <selected>
+                <foreground color="fefefe"/>
+                <inactive_foreground color="586e75"/>
+            </selected>
+        </file>
+    </file_table>
+    <file_groups>
+        <group1>
+        </group1>
+        <group2>
+        </group2>
+        <group3>
+        </group3>
+        <group4>
+        </group4>
+        <group5>
+        </group5>
+        <group6>
+        </group6>
+        <group7>
+        </group7>
+        <group8>
+        </group8>
+        <group9>
+        </group9>
+        <group10>
+        </group10>
+    </file_groups>
+    <!-- Not in the Java app: the selected tab of the active and of the other panel. -->
+    <tabs>
+        <selected>
+            <background color="1c6ea4"/>
+            <inactive_background color="93a1a1"/>
+        </selected>
+    </tabs>
+    <shell>
+        <font family="Menlo,Monospaced,Lucida Sans Typewriter" size ="12"/>
+        <normal>
+        </normal>
+        <selected>
+        </selected>
+    </shell>
+    <terminal>
+        <normal>
+        </normal>
+        <selected>
+        </selected>
+    </terminal>
+    <editor>
+        <normal>
+            <foreground color="4e6369"/>
+            <background color="fdf6e3"/>
+        </normal>
+        <selected>
+        </selected>
+        <current>
+        </current>
+    </editor>
+    <hex_viewer>
+        <normal>
+        </normal>
+        <selected>
+        </selected>
+    </hex_viewer>
+    <location_bar>
+        <normal>
+            <foreground color="4e6369"/>
+            <background color="eee8d5"/>
+        </normal>
+        <selected>
+        </selected>
+    </location_bar>
+    <status_bar>
+        <foreground color="4e6369"/>
+        <background color="eee8d5"/>
+    </status_bar>
+    <quick_list>
+        <header>
+        </header>
+        <item>
+            <normal>
+            </normal>
+            <selected>
+            </selected>
+        </item>
+    </quick_list>
+</theme>
