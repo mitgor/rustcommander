@@ -72,6 +72,30 @@ fn exercise(url: &str) {
     j.transfer(&[item(root.join("dir"))], &local, Some("back"), true);
     assert_eq!(std::fs::read(p.join("back/sub/big.bin")).unwrap(), big);
     assert!(root.join("dir").lookup().unwrap().is_none(), "{url}");
+    // Many small files, which some servers take several at a time: moved there, copied over themselves, moved back.
+    let text = |i: usize| vec![i as u8; i * 700];
+    std::fs::create_dir_all(p.join("many/in")).unwrap();
+    for i in 0..60 {
+        std::fs::write(p.join(if i % 2 == 0 { "many" } else { "many/in" }).join(i.to_string()), text(i)).unwrap();
+    }
+    if let Some(e) = root.join("many").lookup().unwrap() {
+        j.delete(&[(root.join("many"), e)], false);
+    }
+    let before = ctl.bytes_done.load(std::sync::atomic::Ordering::Relaxed);
+    j.transfer(&[item(local.join("many"))], &root, None, true);
+    let sent = ctl.bytes_done.load(std::sync::atomic::Ordering::Relaxed) - before;
+    assert_eq!(sent, (0..60).map(|i| i * 700).sum::<u64>(), "{url}");
+    assert!(!p.join("many").exists(), "{url}");
+    j.transfer(&[item(root.join("many"))], &local, None, false);
+    j.transfer(&[item(local.join("many"))], &root, None, false);
+    std::fs::remove_dir_all(p.join("many")).unwrap();
+    j.transfer(&[item(root.join("many"))], &local, None, true);
+    assert!(root.join("many").lookup().unwrap().is_none(), "{url}");
+    for i in 0..60 {
+        let f = p.join(if i % 2 == 0 { "many" } else { "many/in" }).join(i.to_string());
+        assert!(std::fs::read(f).unwrap() == text(i), "{url} {i}");
+    }
+    assert_eq!(std::fs::read_dir(p.join("many")).unwrap().count(), 31, "{url}");
     println!("ok {}", root.fs.base());
 }
 
