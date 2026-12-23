@@ -4,6 +4,7 @@ pub mod i18n;
 pub mod jobs;
 pub mod rename;
 pub mod search;
+pub mod sizes;
 pub mod sort;
 pub mod theme;
 pub mod tui;

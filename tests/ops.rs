@@ -118,6 +118,105 @@ fn copy_move_delete_local() {
     assert!(log(&u).iter().all(|l| l == "Exists"), "{:?}", log(&u));
 }
 
+/// Small files are copied several at a time; none of that may show in the result.
+#[test]
+fn many_small_files() {
+    let t = tempfile::tempdir().unwrap();
+    let p = t.path();
+    for d in 0..30 {
+        let f = p.join(format!("a/{}/{d}", d % 3));
+        fs::create_dir_all(&f).unwrap();
+        (0..50).for_each(|n| fs::write(f.join(format!("{n}")), format!("{d} {n}")).unwrap());
+    }
+    fs::write(p.join("a/large"), vec![7; 3 << 20]).unwrap();
+    let old = |d: &str| {
+        let l = loc(p.join(d));
+        l.fs.set_mtime(&l.path, 1_000_000_000_000).unwrap()
+    };
+    ["a/0/3", "a/0", "a"].into_iter().for_each(old);
+    for d in ["b", "c", "x", "y", "z"] {
+        fs::create_dir(p.join(d)).unwrap();
+    }
+    let run = |on, items: &[&str], to: &str, mv| {
+        let (ctl, u) = (Ctl::default(), user(on));
+        let items: Vec<Item> = items.iter().map(|i| item(loc(p.join(i)))).collect();
+        Job::new(&ctl, &u).transfer(&items, &loc(p.join(to)), None, mv);
+        (log(&u), ctl.files_done.load(Relaxed), ctl.bytes_done.load(Relaxed))
+    };
+    let (files, dirs, bytes) = measure(&[item(loc(p.join("a")))], &false.into(), &mut |_, _, _| {});
+    assert_eq!(run(OnExists::Ask, &["a"], "b", false), (vec![], files + dirs, bytes));
+    assert_eq!(tree(&p.join("a")), tree(&p.join("b/a")));
+    // Folders keep their dates, although files went into them.
+    for d in ["b/a/0/3", "b/a/0", "b/a"] {
+        assert_eq!(loc(p.join(d)).stat().unwrap().mtime, Some(1_000_000_000_000), "{d}");
+    }
+    // Moving into what is there: the file that is skipped keeps its folders, the others go.
+    fs::create_dir_all(p.join("c/a/1/4")).unwrap();
+    fs::write(p.join("c/a/1/4/7"), "mine").unwrap();
+    assert_eq!(run(OnExists::Skip, &["a"], "c", true).0, ["Exists"]);
+    assert_eq!(tree(&p.join("a")).into_keys().collect::<Vec<_>>(), ["1/", "1/4/", "1/4/7"]);
+    let mut now = tree(&p.join("c/a"));
+    assert_eq!(now.insert("1/4/7".into(), "4 7".into()).unwrap(), "mine");
+    assert_eq!(now, tree(&p.join("b/a")));
+    // Two files that are one at the destination: the second has to ask.
+    fs::write(p.join("x/same"), "first").unwrap();
+    fs::write(p.join("y/same"), "second").unwrap();
+    assert_eq!(run(OnExists::Skip, &["x/same", "y/same"], "z", false).0, ["Exists"]);
+    assert_eq!(fs::read_to_string(p.join("z/same")).unwrap(), "first");
+    // A new name given to one file may be that of another: whichever comes second has to ask.
+    for d in ["m/s", "n/s"] {
+        fs::create_dir_all(p.join(d)).unwrap();
+    }
+    for f in ["m/s/1", "m/s/2", "n/s/1"] {
+        fs::write(p.join(f), f).unwrap();
+    }
+    let (ctl, u) = (Ctl::default(), User { rename: Some("2"), ..user(OnExists::Skip) });
+    Job::new(&ctl, &u).transfer(&[item(loc(p.join("m/s")))], &loc(p.join("n")), None, false);
+    assert_eq!(log(&u), ["Exists", "Exists"]);
+    // One that cannot be read is reported once and does not keep the others from arriving.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let no = p.join("b/a/2/5/9");
+        fs::set_permissions(&no, fs::Permissions::from_mode(0)).unwrap();
+        if fs::read(&no).is_err() {
+            let (l, ..) = run(OnExists::Ask, &["b/a"], "z", false);
+            assert!(l.len() == 1 && l[0].contains("transferring 9"), "{l:?}");
+            assert_eq!(tree(&p.join("z/a")).len() as u64, files + dirs - 2);
+        }
+    }
+}
+
+#[test]
+fn folder_sizes() {
+    let t = tempfile::tempdir().unwrap();
+    let p = t.path();
+    fs::create_dir_all(p.join("a/b/c")).unwrap();
+    fs::create_dir(p.join("a/d")).unwrap();
+    fs::write(p.join("a/b/c/f"), "12345").unwrap();
+    fs::write(p.join("a/b/g"), "123").unwrap();
+    fs::write(p.join("new"), "1").unwrap();
+    let size = |d: &str| {
+        let l = loc(p.join(d));
+        let mut e = [l.stat().unwrap()];
+        rustcommander::sizes::fill(&l.parent().unwrap(), &mut e);
+        e[0].size
+    };
+    let count = || rustcommander::sizes::count(&loc(p.join("a")), &loc(p.join("a")).stat().unwrap());
+    assert_eq!(size("a"), None);
+    count();
+    // One count is enough for everything inside.
+    assert_eq!(["a", "a/b", "a/b/c", "a/d"].map(size), [Some(8), Some(8), Some(5), Some(0)]);
+    // Whatever changes a folder makes those around it unknown, and only those.
+    let (ctl, u) = (Ctl::default(), user(OnExists::Ask));
+    Job::new(&ctl, &u).transfer(&[item(loc(p.join("new")))], &loc(p.join("a/b/c")), None, false);
+    assert_eq!(["a", "a/b", "a/b/c", "a/d"].map(size), [None, None, None, Some(0)]);
+    count();
+    assert_eq!(size("a"), Some(9));
+    Job::new(&ctl, &u).delete(&[item(loc(p.join("a/b/c")))], false);
+    assert_eq!(["a", "a/b", "a/d"].map(size), [None, None, Some(0)]);
+}
+
 #[test]
 fn collisions() {
     let t = tempfile::tempdir().unwrap();

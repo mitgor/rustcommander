@@ -349,7 +349,7 @@ impl Win {
             let (n, size, total) = p.marked_stats();
             let s = match (n, p.current()) {
                 (0, Some(e)) => {
-                    let size = if e.dir { String::new() } else { e.size.map(|s| format!(" - {}", util::size_column(s, app::prefs(|p| p.compact_size)))).unwrap_or_default() };
+                    let size = e.size.map(|s| format!(" - {}", util::size_column(s, app::prefs(|p| p.compact_size)))).unwrap_or_default();
                     let link = p.link_target().map(|t| format!(" → {t}")).unwrap_or_default();
                     format!("{}{link}{size}", e.name)
                 }

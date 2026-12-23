@@ -87,6 +87,7 @@ pub fn perform(w: &Rc<Win>, a: Action) {
             w.focus(1 - w.active.get())
         }
         Stop => {
+            crate::sizes::stop();
             w.panels.iter().for_each(|p| p.stop());
             w.update_status();
         }
@@ -196,7 +197,8 @@ pub fn perform(w: &Rc<Win>, a: Action) {
 
         // files
         View => {
-            if let Some(i) = p.current_item().filter(|i| !i.1.dir) {
+            if p.count_folder() {
+            } else if let Some(i) = p.current_item().filter(|i| !i.1.dir) {
                 viewer::view(i.0)
             }
         }

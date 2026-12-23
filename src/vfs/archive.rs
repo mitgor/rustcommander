@@ -130,7 +130,7 @@ pub fn set_password(archive: &str, p: &str) {
 
 /// Apple's libarchive hands out decomposed accents, APFS keeps whatever it was given. Names inside
 /// archives are therefore always compared and stored composed, or "é" could exist twice.
-fn nfc(s: &str) -> String {
+pub fn nfc(s: &str) -> String {
     icu_normalizer::ComposingNormalizerBorrowed::new_nfc().normalize(s).into_owned()
 }
 
