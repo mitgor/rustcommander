@@ -8,6 +8,7 @@ terminal program on Linux, FreeBSD and Windows.
 - Archives open like folders: zip, tar and 7z can be changed, rar, iso and others read
 - SFTP, FTP(S), WebDAV, S3 and other cloud storage; SMB, NFS and AFP mounted by macOS (elsewhere: mount them yourself)
 - Viewer for text, images, PDF and hex, and a text editor
+- F3 on a folder shows its size in the list, and the sizes of all folders inside are known from then on
 
 **Early version.** SFTP, FTP, WebDAV and S3 are tested against local servers. FTPS, SMB, NFS, AFP, Google
 Cloud Storage, Azure, Google Drive, Dropbox, OneDrive and WebHDFS are written but have never met a real

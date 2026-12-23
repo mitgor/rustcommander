@@ -1,13 +1,14 @@
 //! File operations. No UI in here: progress is read from `Ctl`, questions go through `JobUi`.
 use crate::i18n::fmt;
 use crate::vfs::libarchive::{Format, IFDIR, IFLNK, IFREG, NewEntry, Writer};
+use crate::sizes;
 use crate::vfs::{self, Entry, Loc, Need};
 #[cfg(target_os = "macos")]
 use std::ffi::c_void;
 use std::io::{self, Read, Write};
 use std::path::Path;
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -140,6 +141,57 @@ impl Ctl {
 
 pub type Item = (Loc, Entry);
 
+/// Files up to this size are copied several at a time: with them the time goes into opening and creating.
+const SMALL: u64 = 1 << 20;
+const WORKERS: usize = 8;
+
+struct Task {
+    src: Loc,
+    e: Entry,
+    dst: Loc,
+    there: Option<Entry>,
+    up: Option<usize>,
+}
+enum Small {
+    Done,
+    /// Only the original of a move is still there.
+    Copied,
+    Failed,
+}
+impl Task {
+    fn run(&self, ctl: &Ctl, mv: bool, verify: bool) -> Small {
+        let size = self.e.size.unwrap_or(0);
+        let moved = mv && !self.there.as_ref().is_some_and(|t| t.dir) && self.src.fs.rename(&self.src.path, &self.dst.path).is_ok();
+        if !moved {
+            // The progress of one file is of no interest here, and would mix with that of the others.
+            let own = Ctl { limit: ctl.limit.load(Relaxed).into(), ..Default::default() };
+            if copy_checked(&own, &self.src, &self.e, &self.dst, self.there.as_ref(), false, verify).is_err() {
+                return Small::Failed;
+            }
+        }
+        ctl.bytes_done.fetch_add(size, Relaxed);
+        if mv && !moved && self.src.fs.remove(&self.src.path, false).is_err() { Small::Copied } else { Small::Done }
+    }
+}
+/// A folder on its way, to be finished when everything in it is.
+struct Folder {
+    src: Loc,
+    e: Entry,
+    dst: Loc,
+    new: bool,
+    /// Nothing in it can be in the way of anything else.
+    clear: bool,
+    /// All that is in it was looked at.
+    read: bool,
+    whole: bool,
+    up: Option<usize>,
+}
+/// Are these different names everywhere? `a` and `A` are one file on most Macs.
+fn distinct<'a>(mut v: impl Iterator<Item = &'a Entry>) -> bool {
+    let mut seen = std::collections::HashSet::new();
+    v.all(|e| seen.insert(vfs::archive::nfc(&e.name).to_uppercase().to_lowercase()))
+}
+
 pub struct Job<'a> {
     pub ctl: &'a Ctl,
     pub ui: &'a dyn JobUi,
@@ -148,6 +200,10 @@ pub struct Job<'a> {
     pub skip_errors: bool,
     /// Sources of a move into an archive: only removable once the archive is on disk.
     after: Vec<(Loc, bool)>,
+    small: Vec<Task>,
+    /// Something got another name, so names no longer tell which files get in each other's way.
+    renamed: bool,
+    folders: Vec<Folder>,
 }
 
 /// Staged archive changes are shared state, so only one job at a time may be making them.
@@ -196,7 +252,7 @@ const COPY_EXISTS_HINT: &str = "Cannot write destination file";
 
 impl<'a> Job<'a> {
     pub fn new(ctl: &'a Ctl, ui: &'a dyn JobUi) -> Self {
-        Job { ctl, ui, on_exists: OnExists::Ask, verify: false, skip_errors: false, after: vec![] }
+        Job { ctl, ui, on_exists: OnExists::Ask, verify: false, skip_errors: false, after: vec![], small: vec![], renamed: false, folders: vec![] }
     }
 
     /// Runs `f` until it works or the user gives up on it. `None` = skipped or cancelled.
@@ -271,6 +327,8 @@ impl<'a> Job<'a> {
                         return None;
                     }
                     Answer::RenameTo(n) => {
+                        self.flush(renaming);
+                        self.renamed = true;
                         dst = dst.parent()?.join(&n);
                         continue;
                     }
@@ -320,15 +378,103 @@ impl<'a> Job<'a> {
         let archives = dir.fs.container().is_some() || (mv && items.iter().any(|i| i.0.fs.container().is_some()));
         let _one = archives.then(|| ARCHIVE_JOBS.lock().unwrap_or_else(|p| p.into_inner()));
         self.counted(items, |j| {
+            let apart = distinct(items.iter().map(|i| &i.1));
             for (src, e) in items {
                 if j.ctl.cancelled() {
                     break;
                 }
                 let dst = dir.join(new_name.filter(|_| items.len() == 1).unwrap_or(&e.name));
-                j.one(src, e, dst, mv);
+                if !apart {
+                    j.flush(mv);
+                }
+                j.one(src, e, dst, mv, None);
+            }
+            j.flush(mv);
+            j.close_folders(mv);
+        });
+        sizes::forget(dir);
+        if mv {
+            items.iter().for_each(|i| sizes::forget_tree(&i.0));
+        }
+        self.settle(items.first().map(|i| &i.0).filter(|_| mv), Some(dir));
+    }
+
+    /// Copies the small files put aside, several at a time. Whatever goes wrong is done again one by one,
+    /// where questions can be asked.
+    fn flush(&mut self, mv: bool) {
+        let list = std::mem::take(&mut self.small);
+        if list.is_empty() {
+            return;
+        }
+        self.ctl.file_size.store(0, Relaxed);
+        let (ctl, verify, next) = (self.ctl, self.verify, AtomicUsize::new(0));
+        let results: Vec<OnceLock<Small>> = list.iter().map(|_| OnceLock::new()).collect();
+        std::thread::scope(|s| {
+            for n in 0..WORKERS.min(list.len()) {
+                let (list, results, next) = (&list, &results, &next);
+                s.spawn(move || {
+                    loop {
+                        // Obeys pause. With a speed limit there is only one at work.
+                        if (ctl.tick(0, &mut (Instant::now(), 0)).is_err() && ctl.cancelled()) || (n > 0 && ctl.limit.load(Relaxed) > 0) {
+                            return;
+                        }
+                        let i = next.fetch_add(1, Relaxed);
+                        let Some(t) = list.get(i) else { return };
+                        *ctl.current.lock().unwrap() = t.e.name.clone();
+                        ctl.files_done.fetch_add(1, Relaxed);
+                        let _ = results[i].set(t.run(ctl, mv, verify));
+                    }
+                });
             }
         });
-        self.settle(items.first().map(|i| &i.0).filter(|_| mv), Some(dir));
+        for (t, r) in list.iter().zip(results) {
+            let ok = match r.into_inner() {
+                Some(Small::Done) => true,
+                Some(Small::Copied) => self.remove_source(&t.src, false),
+                Some(Small::Failed) => self.file(&t.src, &t.e, &t.dst, t.there.as_ref(), false) && (!mv || self.remove_source(&t.src, false)),
+                None => false,
+            };
+            if !ok {
+                self.failed(t.up);
+            }
+        }
+    }
+    fn remove_source(&mut self, src: &Loc, dir: bool) -> bool {
+        self.attempt("Cannot delete source file", |_| src.fs.remove(&src.path, dir)).is_some()
+    }
+    /// Something in this folder did not arrive, so a move must leave the folder where it is.
+    fn failed(&mut self, folder: Option<usize>) {
+        if let Some(i) = folder {
+            self.folders[i].whole = false;
+        }
+    }
+    /// Dates of new folders, and removal of moved ones: only once everything is in them. Inner folders first.
+    fn close_folders(&mut self, mv: bool) {
+        while let Some(f) = self.folders.pop() {
+            if f.new && f.read {
+                // Attributes are a courtesy, not every file system has them.
+                if let Some(m) = f.e.mode {
+                    let _ = f.dst.fs.set_mode(&f.dst.path, m);
+                }
+                if let Some(t) = f.e.mtime {
+                    let _ = f.dst.fs.set_mtime(&f.dst.path, t);
+                }
+            }
+            let mut ok = f.whole && f.read;
+            if ok && mv {
+                if f.dst.fs.container().is_some() {
+                    self.after.push((f.src, true));
+                } else if self.ctl.cancelled() {
+                    // Empty by now: all of it has been moved.
+                    ok = f.src.fs.remove(&f.src.path, true).is_ok();
+                } else {
+                    ok = self.remove_source(&f.src, true);
+                }
+            }
+            if !ok {
+                self.failed(f.up);
+            }
+        }
     }
 
     /// Applies or drops what was staged in archives.
@@ -358,36 +504,55 @@ impl<'a> Job<'a> {
         }
     }
 
-    /// True when `src` arrived completely.
-    fn one(&mut self, src: &Loc, e: &Entry, dst: Loc, mv: bool) -> bool {
-        self.ctl.begin(&e.name, e.size.unwrap_or(0));
-        let Some((dst, there, append)) = self.collide(src, e, dst, mv) else { return false };
+    /// `up`: the folder being copied that this belongs to.
+    fn one(&mut self, src: &Loc, e: &Entry, dst: Loc, mv: bool, up: Option<usize>) {
+        let small = !e.dir && !e.link && e.size.is_some_and(|s| s <= SMALL) && src.local_path().is_some() && dst.local_path().is_some();
+        if small && up.is_some_and(|i| self.folders[i].clear) && !self.renamed {
+            // Nothing can be in the way in a folder that was just made.
+            return self.later(src, e, dst, None, mv, up);
+        }
+        if !small {
+            self.ctl.begin(&e.name, e.size.unwrap_or(0));
+        }
+        let Some((dst, there, append)) = self.collide(src, e, dst, mv) else {
+            if small {
+                self.ctl.begin(&e.name, 0);
+            }
+            return self.failed(up);
+        };
+        if small && !append {
+            return self.later(src, e, dst, there, mv, up);
+        }
+        if small {
+            self.ctl.begin(&e.name, e.size.unwrap_or(0));
+        }
         let merge = e.dir && !e.link && there.as_ref().is_some_and(|t| t.dir);
         if mv && !append && !merge && src.same_fs(&dst) && !there.as_ref().is_some_and(|t| t.dir) && src.fs.rename(&src.path, &dst.path).is_ok() {
             self.ctl.bytes_done.fetch_add(e.size.unwrap_or(0), Relaxed);
-            return true;
+            return;
+        }
+        if e.dir && !e.link {
+            return self.folder(src, e, &dst, merge, mv, up);
         }
         let done = if e.link {
             // Counted with what it points to.
             self.ctl.bytes_done.fetch_add(e.size.unwrap_or(0), Relaxed);
             self.link(src, &dst, there.is_some())
-        } else if e.dir {
-            self.folder(src, e, &dst, merge, mv)
         } else {
             self.file(src, e, &dst, there.as_ref(), append)
         };
-        if !done || self.ctl.cancelled() {
-            return false;
+        let done = done && !self.ctl.cancelled();
+        if done && mv && dst.fs.container().is_some() {
+            self.after.push((src.clone(), false));
+        } else if !done || (mv && !self.remove_source(src, false)) {
+            self.failed(up);
         }
-        if mv {
-            let dir = e.dir && !e.link;
-            if dst.fs.container().is_some() {
-                self.after.push((src.clone(), dir));
-            } else {
-                return self.attempt("Cannot delete source file", |_| src.fs.remove(&src.path, dir)).is_some();
-            }
+    }
+    fn later(&mut self, src: &Loc, e: &Entry, dst: Loc, there: Option<Entry>, mv: bool, up: Option<usize>) {
+        self.small.push(Task { src: src.clone(), e: e.clone(), dst, there, up });
+        if self.renamed || self.small.len() >= 1024 {
+            self.flush(mv);
         }
-        true
     }
 
     fn link(&mut self, src: &Loc, dst: &Loc, exists: bool) -> bool {
@@ -406,28 +571,29 @@ impl<'a> Job<'a> {
         .is_some()
     }
 
-    fn folder(&mut self, src: &Loc, e: &Entry, dst: &Loc, exists: bool, mv: bool) -> bool {
-        if !exists && self.attempt("Cannot create folder", |_| dst.fs.mkdir(&dst.path)).is_none() {
-            return false;
+    fn folder(&mut self, src: &Loc, e: &Entry, dst: &Loc, exists: bool, mv: bool, up: Option<usize>) {
+        if exists {
+            sizes::forget(dst);
         }
-        let Some(kids) = self.attempt("Cannot read folder", |_| src.list()) else { return false };
-        let mut all = true;
+        if !exists && self.attempt("Cannot create folder", |_| dst.fs.mkdir(&dst.path)).is_none() {
+            return self.failed(up);
+        }
+        let me = self.folders.len();
+        self.folders.push(Folder { src: src.clone(), e: e.clone(), dst: dst.clone(), new: !exists, clear: false, read: false, whole: true, up });
+        let Some(kids) = self.attempt("Cannot read folder", |_| src.list()) else { return };
+        let apart = distinct(kids.iter());
+        self.folders[me].clear = !exists && apart;
         for k in kids {
             if self.ctl.cancelled() {
-                return false;
+                return;
             }
-            all &= self.one(&src.join(&k.name), &k, dst.join(&k.name), mv);
+            if !apart {
+                // One by one: the first has to be there when the second comes.
+                self.flush(mv);
+            }
+            self.one(&src.join(&k.name), &k, dst.join(&k.name), mv, Some(me));
         }
-        if !exists {
-            // Attributes are a courtesy, not every file system has them.
-            if let Some(m) = e.mode {
-                let _ = dst.fs.set_mode(&dst.path, m);
-            }
-            if let Some(t) = e.mtime {
-                let _ = dst.fs.set_mtime(&dst.path, t);
-            }
-        }
-        all
+        self.folders[me].read = true;
     }
 
     fn file(&mut self, src: &Loc, e: &Entry, dst: &Loc, there: Option<&Entry>, append: bool) -> bool {
@@ -435,12 +601,7 @@ impl<'a> Job<'a> {
         self.attempt(&format!("Error while transferring {}", e.name), |j| {
             j.ctl.file_done.store(0, Relaxed);
             let before = j.ctl.bytes_done.load(Relaxed);
-            let r = copy_file(j.ctl, src, e, dst, there, append).and_then(|_| {
-                if verify && digest(j.ctl, src, Algo::Sha256)? != digest(j.ctl, dst, Algo::Sha256)? {
-                    return Err(io::Error::new(io::ErrorKind::InvalidData, "Integrity check failed: source and destination don't match"));
-                }
-                Ok(())
-            });
+            let r = copy_checked(j.ctl, src, e, dst, there, append, verify);
             j.ctl.bytes_done.store(before + if r.is_ok() { e.size.unwrap_or(0) } else { 0 }, Relaxed);
             r
         })
@@ -462,6 +623,7 @@ impl<'a> Job<'a> {
                     self.remove_tree(l, e);
                 }
             }
+            sizes::forget_tree(l);
         }
         self.settle(items.first().map(|i| &i.0), None);
     }
@@ -765,6 +927,13 @@ fn unlock(_: &Path) -> Option<u32> {
 #[cfg(not(target_os = "macos"))]
 fn set_flags(_: &Path, _: u32) {}
 
+fn copy_checked(ctl: &Ctl, src: &Loc, e: &Entry, dst: &Loc, there: Option<&Entry>, append: bool, verify: bool) -> io::Result<()> {
+    copy_file(ctl, src, e, dst, there, append)?;
+    if verify && digest(ctl, src, Algo::Sha256)? != digest(ctl, dst, Algo::Sha256)? {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "Integrity check failed: source and destination don't match"));
+    }
+    Ok(())
+}
 fn copy_file(ctl: &Ctl, src: &Loc, e: &Entry, dst: &Loc, there: Option<&Entry>, append: bool) -> io::Result<()> {
     if there.is_some_and(|t| t.dir) {
         return Err(io::Error::new(io::ErrorKind::IsADirectory, format!("{} is a folder", dst.display())));
@@ -850,8 +1019,22 @@ fn native_copy(ctl: &Ctl, src: &Path, dst: &Path) -> io::Result<()> {
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
     let mut w = o.open(dst)?;
-    // ponytail: every byte is copied; FICLONE or copy_file_range would be faster on btrfs and XFS.
-    let n = ctl.pump(&mut std::fs::File::open(src)?, &mut w)?;
+    let mut r = std::fs::File::open(src)?;
+    let n = if cfg!(target_os = "linux") && ctl.limit.load(Relaxed) == 0 {
+        // Between files `io::copy` leaves the work to the kernel, which only shares the blocks on btrfs and XFS.
+        let (mut total, mut since) = (0, (Instant::now(), 0));
+        loop {
+            match io::copy(&mut (&mut r).take(8 << 20), &mut w)? {
+                0 => break total,
+                n => {
+                    total += n;
+                    ctl.tick(n, &mut since)?;
+                }
+            }
+        }
+    } else {
+        ctl.pump(&mut r, &mut w)?
+    };
     if n < m.len() {
         return Err(io::Error::new(io::ErrorKind::UnexpectedEof, format!("{}: only {n} of {} bytes could be read", src.display(), m.len())));
     }
@@ -1011,8 +1194,12 @@ pub fn measure(items: &[Item], stop: &AtomicBool, tell: &mut dyn FnMut(u64, u64,
         }
         if e.dir && !e.link {
             t.1 += 1;
+            let was = t.2;
             for k in l.list().unwrap_or_default() {
                 go(&l.join(&k.name), &k, stop, t, tell);
+            }
+            if !stop.load(Relaxed) {
+                sizes::put(l, t.2 - was, e.mtime);
             }
         } else {
             t.0 += 1;

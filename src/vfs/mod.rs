@@ -300,6 +300,9 @@ impl Loc {
     }
     /// Writes a whole file. One that already exists stays as it is until the new contents are complete.
     pub fn store(&self, fill: &mut dyn FnMut(&mut dyn Write) -> io::Result<()>) -> io::Result<()> {
+        if let Some(p) = self.parent() {
+            crate::sizes::forget(&p);
+        }
         if !self.fs.in_place() {
             let mut w = self.fs.write(&self.path, false)?;
             fill(&mut w)?;

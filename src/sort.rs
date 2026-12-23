@@ -66,7 +66,7 @@ pub fn compare(a: &Entry, b: &Entry, s: Sort, folders_first: bool, natural: bool
         return b.dir.cmp(&a.dir);
     }
     let text = |x: &Option<std::sync::Arc<str>>| x.as_deref().unwrap_or("").to_lowercase();
-    let size = |e: &Entry| if e.dir { 0 } else { e.size.unwrap_or(u64::MAX) };
+    let size = |e: &Entry| e.size.unwrap_or(if e.dir { 0 } else { u64::MAX });
     let o = match s.by {
         Column::Name => Ordering::Equal,
         Column::Size => size(a).cmp(&size(b)),

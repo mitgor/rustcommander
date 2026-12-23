@@ -768,6 +768,7 @@ impl Panel {
                 (p.show_hidden || !e.hidden) && (p.show_ds_store || e.name != ".DS_Store")
                     && (p.show_system_folders || !root || !SYSTEM.contains(&e.name.as_str()))
             }).cloned().collect();
+            crate::sizes::fill(&self.loc.borrow(), &mut v);
             v.sort_by(|a, b| crate::sort::compare(a, b, sort, p.folders_first, p.natural_sort));
             (v, p.show_parent && self.loc.borrow().parent().is_some())
         });
@@ -787,6 +788,30 @@ impl Panel {
         if let Some(w) = self.win() {
             w.update_status();
         }
+    }
+    /// Counts the folder under the cursor. False if it is a file.
+    pub fn count_folder(&self) -> bool {
+        let Some((l, e)) = self.current_item().filter(|i| i.1.dir) else { return false };
+        let all = |done: bool| app::windows().iter().flat_map(|w| w.panels.to_vec()).for_each(|p| p.show_sizes(done));
+        let timer = every(0.2, move || all(false));
+        spawn(move || crate::sizes::count(&l, &e), move |_| {
+            timer.invalidate();
+            all(true)
+        });
+        true
+    }
+    fn show_sizes(&self, done: bool) {
+        // Sorting would take the name being typed away.
+        if done && self.sort.get().by == Column::Size && self.renaming.borrow().is_none() && self.quick.borrow().is_none() {
+            return self.rearrange();
+        }
+        crate::sizes::fill(&self.loc.borrow(), &mut self.rows.borrow_mut());
+        self.fit_columns();
+        if let Some(c) = (0..self.table.numberOfColumns()).find(|i| column(&self.table.tableColumns().objectAtIndex(*i as usize)) == Some(Column::Size)) {
+            let r = self.table.rowsInRect(self.table.visibleRect());
+            self.table.reloadDataForRowIndexes_columnIndexes(&NSIndexSet::indexSetWithIndexesInRange(r), &NSIndexSet::indexSetWithIndex(c as usize));
+        }
+        self.status();
     }
     pub fn rearrange(&self) {
         self.arrange(self.current().map(|e| e.name), 0);
@@ -916,7 +941,7 @@ impl Panel {
     pub fn marked_stats(&self) -> (usize, u64, usize) {
         let m = self.marks.borrow();
         let v = self.entries();
-        let size = v.iter().filter(|e| m.contains(&e.name)).filter_map(|e| if e.dir { None } else { e.size }).sum();
+        let size = v.iter().filter(|e| m.contains(&e.name)).filter_map(|e| e.size).sum();
         (m.len(), size, v.len())
     }
     pub fn link_target(&self) -> Option<String> {
@@ -1031,7 +1056,9 @@ impl Panel {
         match c {
             Column::Extension => e.ext().into(),
             Column::Name => e.name.clone(),
-            Column::Size if e.dir => if e.name == ".." { String::new() } else { "<DIR>".into() },
+            Column::Size if e.name == ".." => String::new(),
+            Column::Size if e.dir && let Some(n) = crate::sizes::counting(&self.loc.borrow().join(&e.name)) => format!("{}…", util::size_short(n)),
+            Column::Size if e.dir && e.size.is_none() => "<DIR>".into(),
             Column::Size => e.size.map(|s| util::size_column(s, app::prefs(|p| p.compact_size))).unwrap_or_default(),
             Column::Date => e.mtime.map(|d| util::format_date(d, &app::prefs(|p| p.date_format.clone()))).unwrap_or_default(),
             Column::Permissions if e.name == ".." => String::new(),

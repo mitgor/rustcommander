@@ -29,7 +29,7 @@ Tab  other panel          Enter  open folder or archive
 Backspace  parent folder  Space, Insert  mark
 Type a name to jump to it
 
-F2  rename                F3  view
+F2  rename                F3  view, size of a folder
 F4  edit ($VISUAL, $EDITOR)
 F5  copy                  F6  move
 F7  new folder            F8  to the trash
@@ -71,6 +71,7 @@ impl Panel {
     }
     fn arrange(&mut self, p: &Prefs) {
         self.rows.retain(|e| p.show_hidden || !e.hidden);
+        crate::sizes::fill(&self.loc, &mut self.rows);
         self.rows.sort_by(|a, b| sort::compare(a, b, self.sort, p.folders_first, p.natural_sort));
         let there: HashSet<&str> = self.rows.iter().map(|e| e.name.as_str()).collect();
         self.marks.retain(|m| there.contains(m.as_str()));
@@ -659,8 +660,22 @@ impl<B: Backend> Tui<B> {
     // ---- one file
     fn view(&mut self) -> io::Result<()> {
         let p = self.cursor();
-        let Some(e) = p.entry(p.at).filter(|e| !e.dir) else { return Ok(()) };
+        let Some(e) = p.entry(p.at) else { return Ok(()) };
         let (name, l) = (e.name.clone(), p.loc.join(&e.name));
+        if e.dir {
+            let e = e.clone();
+            if self.fetch(&name, String::new(), move |_| Ok(crate::sizes::count(&l, &e)))?.is_none() {
+                crate::sizes::stop();
+            }
+            for p in &mut self.panels {
+                let at = p.entry(p.at).map(|e| e.name.clone());
+                p.arrange(&self.prefs);
+                if let Some(n) = at {
+                    p.select(&n);
+                }
+            }
+            return Ok(());
+        }
         let Some(b) = self.fetch(&name, String::new(), move |_| {
             let mut b = vec![];
             l.fs.read(&l.path, 0)?.take(VIEW + 1).read_to_end(&mut b)?;
@@ -868,8 +883,8 @@ fn draw_panel(f: &mut Frame, area: Rect, p: &mut Panel, active: bool, prefs: &Pr
         let marked = e.is_some_and(|e| p.marks.contains(&e.name));
         let name = shorten(e.map_or("..", |e| &e.name), name_width.saturating_sub(1));
         let size = match e {
-            Some(e) if !e.dir => e.size.map(|s| util::size_column(s, true)).unwrap_or_default(),
-            Some(_) => "<DIR>".into(),
+            Some(e) if e.dir && e.size.is_none() => "<DIR>".into(),
+            Some(e) => e.size.map(|s| util::size_column(s, true)).unwrap_or_default(),
             None => String::new(),
         };
         let date = e.and_then(|e| e.mtime).filter(|_| date_width > 0).map(|m| util::format_date(m, &prefs.date_format)).unwrap_or_default();
@@ -978,6 +993,9 @@ mod tests {
         }
         let (_, s) = play(p, &["=two"]);
         assert!(s.contains("one.txt") && s.contains("<DIR>") && s.contains("F5 Copy"), "{s}");
+        // F3 on a folder puts its size in the list.
+        let (_, s) = play(p, &["=sub", "F3"]);
+        assert!(s.contains("1 KB") && !s.contains("<DIR>"), "{s}");
         // Enter on the question about an existing file changes nothing; 3 overwrites.
         play(p, &["=one", "F5", "ENTER", "ENTER"]);
         assert_eq!(read("r/one.txt").unwrap(), "old");
