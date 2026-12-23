@@ -40,8 +40,10 @@ proprietary server or an external tool).
 ## Details
 - Whole files are written through `Loc::store` (temp name, then rename) wherever a write is visible
   while it runs; object stores commit on finish and abort otherwise.
-- One thread walks the tree, makes folders and asks questions. Local files up to 1 MB are put aside and copied eight at
+- One thread walks the tree, makes folders and asks questions. Files up to 1 MB, local or on SFTP, are put aside and copied eight at
   a time; what fails there is repeated alone, where it can ask. 20,000 small files: 2.5 times as fast as one by one.
+  Over SFTP with 40 ms to the server, 100 small files: 7 to 9 times as fast. Large files: up to 32 reads or 64 writes
+  are on their way at once.
 - `sizes` remembers what counting a tree found, for every folder in it. An entry is dropped when the app changes
   something below it, and not shown when the folder has another date. Deeper changes by other programs need another F3.
 - One lock (`jobs::hold`) covers every change inside archives.

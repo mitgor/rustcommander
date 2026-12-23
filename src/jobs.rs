@@ -8,7 +8,7 @@ use std::ffi::c_void;
 use std::io::{self, Read, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -48,14 +48,14 @@ pub trait JobUi: Send + Sync {
 
 /// Shared between the worker and whoever shows its progress.
 pub struct Ctl {
-    pub cancel: AtomicBool,
-    pub paused: AtomicBool,
+    pub cancel: Arc<AtomicBool>,
+    pub paused: Arc<AtomicBool>,
     pub skip_file: AtomicBool,
     /// Bytes per second, 0 = unlimited.
-    pub limit: AtomicU64,
+    pub limit: Arc<AtomicU64>,
     pub files_done: AtomicU64,
     pub files_total: AtomicU64,
-    pub bytes_done: AtomicU64,
+    pub bytes_done: Arc<AtomicU64>,
     pub bytes_total: AtomicU64,
     pub file_done: AtomicU64,
     pub file_size: AtomicU64,
@@ -65,8 +65,8 @@ pub struct Ctl {
 impl Default for Ctl {
     fn default() -> Self {
         Ctl {
-            cancel: false.into(), paused: false.into(), skip_file: false.into(), limit: 0.into(), files_done: 0.into(),
-            files_total: 0.into(), bytes_done: 0.into(), bytes_total: 0.into(), file_done: 0.into(), file_size: 0.into(),
+            cancel: Default::default(), paused: Default::default(), skip_file: false.into(), limit: Default::default(), files_done: 0.into(),
+            files_total: 0.into(), bytes_done: Default::default(), bytes_total: 0.into(), file_done: 0.into(), file_size: 0.into(),
             current: Default::default(), started: Instant::now(),
         }
     }
@@ -161,11 +161,19 @@ enum Small {
 impl Task {
     fn run(&self, ctl: &Ctl, mv: bool, verify: bool) -> Small {
         let size = self.e.size.unwrap_or(0);
-        let moved = mv && !self.there.as_ref().is_some_and(|t| t.dir) && self.src.fs.rename(&self.src.path, &self.dst.path).is_ok();
+        let moved = mv && self.src.same_fs(&self.dst) && !self.there.as_ref().is_some_and(|t| t.dir) && self.src.fs.rename(&self.src.path, &self.dst.path).is_ok();
         if !moved {
             // The progress of one file is of no interest here, and would mix with that of the others.
-            let own = Ctl { limit: ctl.limit.load(Relaxed).into(), ..Default::default() };
-            if copy_checked(&own, &self.src, &self.e, &self.dst, self.there.as_ref(), false, verify).is_err() {
+            let own = Ctl {
+                cancel: ctl.cancel.clone(),
+                paused: ctl.paused.clone(),
+                limit: ctl.limit.clone(),
+                bytes_done: ctl.bytes_done.clone(),
+                ..Default::default()
+            };
+            let r = copy_checked(&own, &self.src, &self.e, &self.dst, self.there.as_ref(), false, verify);
+            ctl.bytes_done.fetch_sub(own.file_done.load(Relaxed), Relaxed);
+            if r.is_err() {
                 return Small::Failed;
             }
         }
@@ -506,7 +514,7 @@ impl<'a> Job<'a> {
 
     /// `up`: the folder being copied that this belongs to.
     fn one(&mut self, src: &Loc, e: &Entry, dst: Loc, mv: bool, up: Option<usize>) {
-        let small = !e.dir && !e.link && e.size.is_some_and(|s| s <= SMALL) && src.local_path().is_some() && dst.local_path().is_some();
+        let small = !e.dir && !e.link && e.size.is_some_and(|s| s <= SMALL) && src.fs.parallel() && dst.fs.parallel();
         if small && up.is_some_and(|i| self.folders[i].clear) && !self.renamed {
             // Nothing can be in the way in a folder that was just made.
             return self.later(src, e, dst, None, mv, up);

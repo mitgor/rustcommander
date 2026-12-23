@@ -152,6 +152,9 @@ pub fn set_mtime(path: &Path, ms: i64) -> io::Result<()> {
 }
 
 impl Fs for Local {
+    fn parallel(&self) -> bool {
+        true
+    }
     fn in_place(&self) -> bool {
         true
     }

@@ -125,6 +125,10 @@ pub trait Fs: Send + Sync {
     fn in_place(&self) -> bool {
         false
     }
+    /// Works on several files at once, and gains from it.
+    fn parallel(&self) -> bool {
+        false
+    }
     /// Absolute path with every link followed; `None` when it can't be told.
     fn real_path(&self, path: &str) -> Option<String> {
         None

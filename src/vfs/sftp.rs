@@ -2,7 +2,7 @@ use super::url::Url;
 use super::*;
 use russh::client::{self, KeyboardInteractiveAuthResponse as Kbd};
 use russh::keys::{self, PrivateKeyWithHashAlg};
-use russh_sftp::client::SftpSession;
+use russh_sftp::client::{Config, SftpSession};
 use russh_sftp::protocol::{FileAttributes, OpenFlags};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
@@ -108,7 +108,10 @@ impl Sftp {
         let user = if u.user.is_empty() { std::env::var("USER").unwrap_or_default() } else { u.user.clone() };
         let check = Check { host: u.host.clone(), port, problem: Default::default() };
         let problem = check.problem.clone();
-        let cfg = client::Config { keepalive_interval: Some(Duration::from_secs(30)), ..Default::default() };
+        let cfg = client::Config { keepalive_interval: Some(Duration::from_secs(30)), nodelay: true, window_size: 8 << 20, ..Default::default() };
+        // How much is on its way at once limits the speed over a long distance. More of it also waits longer
+        // for its answer on a slow line, hence the time.
+        let sftp = Config { max_concurrent_reads: 32, max_concurrent_writes: 64, request_timeout_secs: 60, ..Default::default() };
         rt().block_on(async {
             let conn = tokio::time::timeout(Duration::from_secs(20), client::connect(Arc::new(cfg), (u.host.as_str(), port), check)).await;
             let mut ssh = match conn {
@@ -121,7 +124,7 @@ impl Sftp {
             }
             let ch = ssh.channel_open_session().await.map_err(io::Error::other)?;
             ch.request_subsystem(true, "sftp").await.map_err(io::Error::other)?;
-            let s = SftpSession::new(ch.into_stream()).await.map_err(err)?;
+            let s = SftpSession::new_with_config(ch.into_stream(), sftp).await.map_err(err)?;
             let home = s.canonicalize(".").await.ok().map(|h| h.to_string());
             Ok((Live { s, ssh }, home))
         })
@@ -214,6 +217,9 @@ impl Drop for RemoteFile {
 }
 
 impl Fs for Sftp {
+    fn parallel(&self) -> bool {
+        true
+    }
     fn in_place(&self) -> bool {
         true
     }
