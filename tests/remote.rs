@@ -16,6 +16,22 @@ impl JobUi for Strict {
     }
 }
 
+/// Leaves everything alone that is in the way, and remembers what it was asked about.
+#[derive(Default)]
+struct Skips(std::sync::Mutex<Vec<String>>);
+impl JobUi for Skips {
+    fn collision(&self, _: Conflict, s: (&Loc, &Entry), _: (&Loc, Option<&Entry>)) -> Answer {
+        self.0.lock().unwrap().push(s.1.name.clone());
+        Answer::Do { how: OnExists::Skip, all: false }
+    }
+    fn error(&self, m: &str, e: &io::Error) -> OnError {
+        panic!("{m}: {e}");
+    }
+    fn password(&self, _: &str) -> Option<String> {
+        None
+    }
+}
+
 fn exercise(url: &str) {
     let root = match resolve(url) {
         Err(e) => match Need::of(&e) {
@@ -62,7 +78,7 @@ fn exercise(url: &str) {
     assert_eq!(resolve(&format!("{}/added", z.display())).unwrap().read_all().unwrap(), b"hello");
     // An overwrite that breaks off leaves the old file and nothing else; the next one works.
     let (f, before) = (root.join("dir/moved.bin"), root.join("dir").list().unwrap().len());
-    let r = f.store(&mut |w| w.write_all(&vec![1; 1 << 20]).and(Err(io::Error::other("cut off"))));
+    let r = f.store(&mut |w| w.write_all(&vec![1; 20 << 20]).and(Err(io::Error::other("cut off"))));
     assert!(r.unwrap_err().to_string().contains("cut off"), "{url}");
     assert!(f.read_all().unwrap() == big, "{url}");
     f.store(&mut |w| w.write_all(b"short")).unwrap();
@@ -96,6 +112,26 @@ fn exercise(url: &str) {
         assert!(std::fs::read(f).unwrap() == text(i), "{url} {i}");
     }
     assert_eq!(std::fs::read_dir(p.join("many")).unwrap().count(), 31, "{url}");
+    // Marked files going into a folder that has things in it: the one in the way is asked about, and only that.
+    let into = root.join("many");
+    into.fs.mkdir(&into.path).unwrap();
+    into.join("7").write_all(b"old").unwrap();
+    into.fs.mkdir(&into.join("sub").path).unwrap();
+    into.join("sub/kept").write_all(b"kept").unwrap();
+    let mut marked: Vec<_> = local.join("many").list().unwrap().into_iter().filter(|e| !e.dir).map(|e| (local.join("many").join(&e.name), e)).collect();
+    std::fs::write(p.join("many/7"), "new").unwrap();
+    marked.push(item(local.join("many/7")));
+    let ask = Skips::default();
+    Job::new(&ctl, &ask).transfer(&marked, &into, None, false);
+    assert_eq!(*ask.0.lock().unwrap(), ["7"], "{url}");
+    assert_eq!(into.join("7").read_all().unwrap(), b"old", "{url}");
+    assert_eq!(into.list().unwrap().len(), 32, "{url}");
+    // The server's own copy never takes the place of a folder.
+    if !url.starts_with("s3") {
+        assert!(into.fs.copy(&into.join("7").path, &into.join("sub").path, 3, &|| false).is_err(), "{url}");
+    }
+    assert_eq!(into.join("sub/kept").read_all().unwrap(), b"kept", "{url}");
+    j.delete(&[item(into)], false);
     println!("ok {}", root.fs.base());
 }
 

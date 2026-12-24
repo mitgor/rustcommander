@@ -5,6 +5,7 @@ use crate::sizes;
 use crate::vfs::{self, Entry, Loc, Need};
 #[cfg(target_os = "macos")]
 use std::ffi::c_void;
+use std::collections::HashSet;
 use std::io::{self, Read, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
@@ -143,7 +144,14 @@ pub type Item = (Loc, Entry);
 
 /// Files up to this size are copied several at a time: with them the time goes into opening and creating.
 const SMALL: u64 = 1 << 20;
-const WORKERS: usize = 8;
+/// How many of them. Within one server every copy may take two connections.
+fn at_once(src: &Loc, dst: &Loc) -> usize {
+    let n = src.fs.at_once().min(dst.fs.at_once());
+    if src.same_fs(dst) && src.local_path().is_none() { n / 2 } else { n }
+}
+/// With this many names to look up on a server, listing the folder is faster.
+// ponytail: a guess. It loses when a few files go into a folder with very many.
+const MANY: usize = 10;
 
 struct Task {
     src: Loc,
@@ -187,17 +195,29 @@ struct Folder {
     e: Entry,
     dst: Loc,
     new: bool,
-    /// Nothing in it can be in the way of anything else.
-    clear: bool,
+    taken: Taken,
     /// All that is in it was looked at.
     read: bool,
     whole: bool,
     up: Option<usize>,
 }
-/// Are these different names everywhere? `a` and `A` are one file on most Macs.
+/// The names in a folder that something is copied to, as `fold` gives them: nothing else can be in the way
+/// there. `None` when that isn't known, so that every name has to be looked up.
+type Taken = Option<HashSet<String>>;
+/// The same for names that may mean the same file: `a` and `A` are one on most Macs.
+fn fold(name: &str) -> String {
+    vfs::archive::nfc(name).to_uppercase().to_lowercase()
+}
 fn distinct<'a>(mut v: impl Iterator<Item = &'a Entry>) -> bool {
-    let mut seen = std::collections::HashSet::new();
-    v.all(|e| seen.insert(vfs::archive::nfc(&e.name).to_uppercase().to_lowercase()))
+    let mut seen = HashSet::new();
+    v.all(|e| seen.insert(fold(&e.name)))
+}
+/// For `n` files that are about to go into `dir`, which exists.
+fn taken(dir: &Loc, n: usize) -> Taken {
+    if n < MANY || !dir.fs.base().contains("://") || dir.fs.container().is_some() {
+        return None;
+    }
+    Some(dir.list().ok()?.iter().map(|e| fold(&e.name)).collect())
 }
 
 pub struct Job<'a> {
@@ -212,6 +232,8 @@ pub struct Job<'a> {
     /// Something got another name, so names no longer tell which files get in each other's way.
     renamed: bool,
     folders: Vec<Folder>,
+    /// Of the folder everything goes to.
+    top: Taken,
 }
 
 /// Staged archive changes are shared state, so only one job at a time may be making them.
@@ -260,7 +282,7 @@ const COPY_EXISTS_HINT: &str = "Cannot write destination file";
 
 impl<'a> Job<'a> {
     pub fn new(ctl: &'a Ctl, ui: &'a dyn JobUi) -> Self {
-        Job { ctl, ui, on_exists: OnExists::Ask, verify: false, skip_errors: false, after: vec![], small: vec![], renamed: false, folders: vec![] }
+        Job { ctl, ui, on_exists: OnExists::Ask, verify: false, skip_errors: false, after: vec![], small: vec![], renamed: false, folders: vec![], top: None }
     }
 
     /// Runs `f` until it works or the user gives up on it. `None` = skipped or cancelled.
@@ -303,12 +325,12 @@ impl<'a> Job<'a> {
     }
 
     /// Decides what to do about an existing destination. `None` = leave this file alone.
-    /// Returns the final destination and whether to append to it.
-    fn collide(&mut self, src: &Loc, e: &Entry, dst: Loc, renaming: bool) -> Option<(Loc, Option<Entry>, bool)> {
+    /// Returns the final destination and whether to append to it. `free`: known not to exist.
+    fn collide(&mut self, src: &Loc, e: &Entry, dst: Loc, renaming: bool, mut free: bool) -> Option<(Loc, Option<Entry>, bool)> {
         let mut dst = dst;
         loop {
             let d = dst.clone();
-            let there = self.attempt(COPY_EXISTS_HINT, |_| d.lookup())?;
+            let there = if std::mem::take(&mut free) { None } else { self.attempt(COPY_EXISTS_HINT, |_| d.lookup())? };
             let entry = same_entry(src, &dst);
             let kind = if entry || (there.is_some() && same_file(src, &dst)) {
                 let case_only = entry && src.path != dst.path && src.path.to_lowercase() == dst.path.to_lowercase();
@@ -387,6 +409,7 @@ impl<'a> Job<'a> {
         let _one = archives.then(|| ARCHIVE_JOBS.lock().unwrap_or_else(|p| p.into_inner()));
         self.counted(items, |j| {
             let apart = distinct(items.iter().map(|i| &i.1));
+            j.top = if apart { taken(dir, items.len()) } else { None };
             for (src, e) in items {
                 if j.ctl.cancelled() {
                     break;
@@ -418,12 +441,14 @@ impl<'a> Job<'a> {
         let (ctl, verify, next) = (self.ctl, self.verify, AtomicUsize::new(0));
         let results: Vec<OnceLock<Small>> = list.iter().map(|_| OnceLock::new()).collect();
         std::thread::scope(|s| {
-            for n in 0..WORKERS.min(list.len()) {
+            for n in 0..at_once(&list[0].src, &list[0].dst).clamp(1, list.len()) {
                 let (list, results, next) = (&list, &results, &next);
                 s.spawn(move || {
                     loop {
-                        // Obeys pause. With a speed limit there is only one at work.
-                        if (ctl.tick(0, &mut (Instant::now(), 0)).is_err() && ctl.cancelled()) || (n > 0 && ctl.limit.load(Relaxed) > 0) {
+                        // Obeys pause. With a speed limit there is only one at work, and fewer when a server
+                        // turns out to allow fewer connections.
+                        let extra = n > 0 && (ctl.limit.load(Relaxed) > 0 || n >= at_once(&list[0].src, &list[0].dst));
+                        if (ctl.tick(0, &mut (Instant::now(), 0)).is_err() && ctl.cancelled()) || extra {
                             return;
                         }
                         let i = next.fetch_add(1, Relaxed);
@@ -514,15 +539,16 @@ impl<'a> Job<'a> {
 
     /// `up`: the folder being copied that this belongs to.
     fn one(&mut self, src: &Loc, e: &Entry, dst: Loc, mv: bool, up: Option<usize>) {
-        let small = !e.dir && !e.link && e.size.is_some_and(|s| s <= SMALL) && src.fs.parallel() && dst.fs.parallel();
-        if small && up.is_some_and(|i| self.folders[i].clear) && !self.renamed {
-            // Nothing can be in the way in a folder that was just made.
+        let small = !e.dir && !e.link && e.size.is_some_and(|s| s <= SMALL) && at_once(src, &dst) > 1;
+        let known = up.map_or(&self.top, |i| &self.folders[i].taken);
+        let free = !self.renamed && known.as_ref().is_some_and(|t| !t.contains(&fold(&dst.name())));
+        if small && free {
             return self.later(src, e, dst, None, mv, up);
         }
         if !small {
             self.ctl.begin(&e.name, e.size.unwrap_or(0));
         }
-        let Some((dst, there, append)) = self.collide(src, e, dst, mv) else {
+        let Some((dst, there, append)) = self.collide(src, e, dst, mv, free) else {
             if small {
                 self.ctl.begin(&e.name, 0);
             }
@@ -587,10 +613,14 @@ impl<'a> Job<'a> {
             return self.failed(up);
         }
         let me = self.folders.len();
-        self.folders.push(Folder { src: src.clone(), e: e.clone(), dst: dst.clone(), new: !exists, clear: false, read: false, whole: true, up });
+        self.folders.push(Folder { src: src.clone(), e: e.clone(), dst: dst.clone(), new: !exists, taken: None, read: false, whole: true, up });
         let Some(kids) = self.attempt("Cannot read folder", |_| src.list()) else { return };
         let apart = distinct(kids.iter());
-        self.folders[me].clear = !exists && apart;
+        self.folders[me].taken = match (apart, exists) {
+            (false, _) => None,
+            (_, true) => taken(dst, kids.len()),
+            _ => Some(HashSet::new()),
+        };
         for k in kids {
             if self.ctl.cancelled() {
                 return;
@@ -822,7 +852,7 @@ impl<'a> Job<'a> {
     pub fn combine(&mut self, parts: &[Item], dst: &Loc) -> Option<Option<bool>> {
         let first = parts.first()?;
         let _one = hold(dst);
-        let (dst, _, _) = self.collide(&first.0, &first.1, dst.clone(), false)?;
+        let (dst, _, _) = self.collide(&first.0, &first.1, dst.clone(), false, false)?;
         let r = self.attempt("Combine file error", |j| {
             j.ctl.bytes_done.store(0, Relaxed);
             let mut h = crc32fast::Hasher::new();
@@ -982,6 +1012,17 @@ fn copy_file(ctl: &Ctl, src: &Loc, e: &Entry, dst: &Loc, there: Option<&Entry>, 
             let _ = std::fs::remove_file(&tmp);
         }
         return r;
+    }
+    if !append && src.same_fs(dst) {
+        // The server's own copy, if it has that. Else, or if it fails, the long way round.
+        let stop = || ctl.cancelled() || ctl.skip_file.load(Relaxed);
+        if src.fs.copy(&src.path, &dst.path, e.size.unwrap_or(u64::MAX), &stop).is_ok() {
+            if let Some(p) = dst.parent() {
+                sizes::forget(&p);
+            }
+            return Ok(());
+        }
+        ctl.tick(0, &mut (Instant::now(), 0))?;
     }
     if append {
         // Asked anew each time: an attempt that failed may have added something.

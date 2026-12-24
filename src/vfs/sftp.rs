@@ -217,8 +217,8 @@ impl Drop for RemoteFile {
 }
 
 impl Fs for Sftp {
-    fn parallel(&self) -> bool {
-        true
+    fn at_once(&self) -> usize {
+        WORKERS
     }
     fn in_place(&self) -> bool {
         true
