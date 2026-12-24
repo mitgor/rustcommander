@@ -1,6 +1,6 @@
 [package]
 name = "rustcommander"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 authors = ["mitgor"]
 license = "GPL-3.0-or-later"

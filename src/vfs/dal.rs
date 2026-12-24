@@ -3,6 +3,7 @@ use super::url::Url;
 use super::*;
 use opendal::blocking::{Operator, Writer};
 use opendal::layers::RetryLayer;
+use opendal::options::WriteOptions;
 use opendal::{ErrorKind, Metadata};
 
 pub const SCHEMES: [&str; 11] = ["s3", "gcs", "azblob", "gdrive", "dropbox", "onedrive", "webdav", "webdavs", "webhdfs", "http", "https"];
@@ -10,6 +11,7 @@ pub const SCHEMES: [&str; 11] = ["s3", "gcs", "azblob", "gdrive", "dropbox", "on
 pub struct Dal {
     u: Url,
     op: Operator,
+    asy: opendal::Operator,
 }
 
 fn err(e: opendal::Error) -> io::Error {
@@ -75,6 +77,10 @@ impl Dal {
                 set("endpoint", &format!("{}://{hostport}", if tls { "https" } else { "http" }));
                 set("username", &u.user);
                 set("password", &u.password);
+                if u.scheme.starts_with("webdav") {
+                    // Would look for the parent folder before every upload; copying makes folders itself.
+                    set("disable_create_dir", "true");
+                }
                 if u.scheme.starts_with("webdav") { "webdav" } else { "http" }
             }
             "webhdfs" => {
@@ -88,8 +94,8 @@ impl Dal {
             set(k, v);
         }
         let _g = rt().enter();
-        let op = opendal::Operator::via_iter(scheme, kv).map_err(err)?.layer(RetryLayer::new().with_max_times(3));
-        let d = Dal { u: u.clone(), op: Operator::new(op).map_err(err)? };
+        let asy = opendal::Operator::via_iter(scheme, kv).map_err(err)?.layer(RetryLayer::new().with_max_times(3));
+        let d = Dal { u: u.clone(), op: Operator::new(asy.clone()).map_err(err)?, asy };
         // Find out about bad credentials now, not in the middle of a copy.
         if !matches!(scheme, "http") {
             match d.op.check() {
@@ -102,6 +108,13 @@ impl Dal {
     }
     fn is_http(&self) -> bool {
         self.u.scheme.starts_with("http")
+    }
+    /// The services this was tried with. Others may limit requests, or make the same folder twice.
+    fn fast(&self) -> bool {
+        self.u.scheme == "s3" || self.is_webdav()
+    }
+    fn is_webdav(&self) -> bool {
+        self.u.scheme.starts_with("webdav")
     }
 }
 
@@ -122,7 +135,8 @@ fn links(html: &str) -> Vec<Entry> {
 }
 
 /// Not OpenDAL's own `StdWriter`: that one stores the half-written file when it is dropped.
-// ponytail: parts have the service's minimum size, so S3's limit of 10,000 parts means 50 GB per file.
+// ponytail: S3's limit of 10,000 parts means 80 GB per file with parts of this size.
+const PART: usize = 8 << 20;
 struct DalSink(Option<Writer>);
 impl Write for DalSink {
     fn write(&mut self, b: &[u8]) -> io::Result<usize> {
@@ -183,6 +197,35 @@ impl Fs for Dal {
     fn writable(&self) -> bool {
         !self.is_http()
     }
+    fn at_once(&self) -> usize {
+        if self.fast() { WORKERS } else { 1 }
+    }
+    fn copy(&self, from: &str, to: &str, size: u64, stop: &dyn Fn() -> bool) -> io::Result<()> {
+        // S3 copies larger ones in parts, which would stay behind when it is stopped.
+        if !self.fast() || size > 5 << 30 {
+            return unsupported();
+        }
+        if self.is_webdav() {
+            // WebDAV would replace a folder of that name, with all that is in it.
+            match self.op.stat(file(to)) {
+                Ok(m) if m.is_file() => {}
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                Ok(_) => return Err(io::ErrorKind::IsADirectory.into()),
+                Err(e) => return Err(err(e)),
+            }
+        }
+        rt().block_on(async {
+            let work = self.asy.copy(file(from), file(to));
+            tokio::pin!(work);
+            loop {
+                match tokio::time::timeout(std::time::Duration::from_millis(100), &mut work).await {
+                    Ok(r) => return r.map(drop).map_err(err),
+                    Err(_) if stop() => return Err(io::ErrorKind::Interrupted.into()),
+                    Err(_) => {}
+                }
+            }
+        })
+    }
     fn list(&self, path: &str) -> io::Result<Vec<Entry>> {
         let dir = folder(path);
         if self.is_http() {
@@ -229,7 +272,8 @@ impl Fs for Dal {
             let f = std::fs::File::options().read(true).write(true).create_new(true).open(&tmp)?;
             return Ok(Box::new(SpoolSink { f, tmp, path: file(path).into(), op: self.op.clone() }));
         }
-        Ok(Box::new(DalSink(Some(self.op.writer(file(path)).map_err(err)?))))
+        let how = if self.fast() { WriteOptions { chunk: Some(PART), concurrent: 8, ..Default::default() } } else { Default::default() };
+        Ok(Box::new(DalSink(Some(self.op.writer_options(file(path), how).map_err(err)?))))
     }
     fn mkdir(&self, path: &str) -> io::Result<()> {
         self.op.create_dir(&folder(path)).map_err(err)

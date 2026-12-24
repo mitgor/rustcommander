@@ -125,9 +125,14 @@ pub trait Fs: Send + Sync {
     fn in_place(&self) -> bool {
         false
     }
-    /// Works on several files at once, and gains from it.
-    fn parallel(&self) -> bool {
-        false
+    /// How many files to copy at the same time; more than one only where that is faster.
+    fn at_once(&self) -> usize {
+        1
+    }
+    /// Copies a file within this file system without its contents coming here. Replaces `to`.
+    /// Ends early, with an error, once `stop` says so.
+    fn copy(&self, from: &str, to: &str, size: u64, stop: &dyn Fn() -> bool) -> io::Result<()> {
+        unsupported()
     }
     /// Absolute path with every link followed; `None` when it can't be told.
     fn real_path(&self, path: &str) -> Option<String> {
@@ -155,6 +160,9 @@ pub trait Fs: Send + Sync {
         None
     }
 }
+
+/// For `Fs::at_once`.
+pub const WORKERS: usize = 8;
 
 /// Raised (inside an `io::Error`) when the user has to supply something before a retry can work.
 #[derive(Debug, Clone)]
