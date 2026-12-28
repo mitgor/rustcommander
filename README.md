@@ -24,6 +24,15 @@ server. Try it on copies first.
 Search, split, compare, batch rename and the other tools are only in the Mac app so far. Shortcuts are the same,
 with Ctrl for Cmd; F1 lists them.
 
+## Install
+
+On an Apple silicon Mac, with [Homebrew](https://brew.sh):
+
+    brew install --cask mitgor/tap/rustcommander
+
+Downloads for macOS, Windows, Linux and FreeBSD are under
+[Releases](https://github.com/mitgor/rustcommander/releases/latest).
+
 ## Build and run
 
     cargo run
